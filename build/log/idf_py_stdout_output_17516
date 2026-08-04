@@ -1,0 +1,71 @@
+[1/5] C:\Windows\system32\cmd.exe /C "cd /D C:\Users\Godwin\Desktop\esp32_s3_gpio_io_demo\build\esp-idf\esptool_py && C:\Espressif\tools\python\v5.4.2\venv\Scripts\python.exe C:/Espressif/v5.4.2/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app C:/Users/Godwin/Desktop/esp32_s3_gpio_io_demo/build/partition_table/partition-table.bin C:/Users/Godwin/Desktop/esp32_s3_gpio_io_demo/build/esp32_s3_gpio_io_demo.bin"
+esp32_s3_gpio_io_demo.bin binary size 0xbe1f0 bytes. Smallest app partition is 0x100000 bytes. 0x41e10 bytes (26%) free.
+[2/5] Performing build step for 'bootloader'
+[1/1] C:\Windows\system32\cmd.exe /C "cd /D C:\Users\Godwin\Desktop\esp32_s3_gpio_io_demo\build\bootloader\esp-idf\esptool_py && C:\Espressif\tools\python\v5.4.2\venv\Scripts\python.exe C:/Espressif/v5.4.2/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 C:/Users/Godwin/Desktop/esp32_s3_gpio_io_demo/build/bootloader/bootloader.bin"
+Bootloader binary size 0x5130 bytes. 0x2ed0 bytes (37%) free.
+[3/5] No install step for 'bootloader'
+[4/5] Completed 'bootloader'
+[4/5] C:\Windows\system32\cmd.exe /C "cd /D C:\Espressif\v5.4.2\esp-idf\components\esptool_py && C:\Espressif\tools\cmake\3.30.2\bin\cmake.exe -D IDF_PATH=C:/Espressif/v5.4.2/esp-idf -D SERIAL_TOOL=C:/Espressif/tools/python/v5.4.2/venv/Scripts/python.exe;;C:/Espressif/v5.4.2/esp-idf/components/esptool_py/esptool/esptool.py;--chip;esp32s3 -D SERIAL_TOOL_ARGS=--before=default_reset;--after=hard_reset;write_flash;@flash_args -D WORKING_DIRECTORY=C:/Users/Godwin/Desktop/esp32_s3_gpio_io_demo/build -P C:/Espressif/v5.4.2/esp-idf/components/esptool_py/run_serial_tool.cmake"
+esptool.py --chip esp32s3 -p COM14 -b 460800 --before=default_reset --after=hard_reset write_flash --flash_mode dio --flash_freq 80m --flash_size 2MB 0x0 bootloader/bootloader.bin 0x10000 esp32_s3_gpio_io_demo.bin 0x8000 partition_table/partition-table.bin
+esptool.py v4.12.0
+Serial port COM14
+Connecting...
+Chip is ESP32-S3 (QFN56) (revision v0.2)
+Features: WiFi, BLE, Embedded Flash 4MB (XMC), Embedded PSRAM 2MB (AP_3v3)
+Crystal is 40MHz
+USB mode: USB-Serial/JTAG
+MAC: 28:84:85:6b:c6:28
+Uploading stub...
+Running stub...
+Stub running...
+Changing baud rate to 460800
+Changed.
+Configuring flash size...
+Flash will be erased from 0x00000000 to 0x00005fff...
+Flash will be erased from 0x00010000 to 0x000cefff...
+Flash will be erased from 0x00008000 to 0x00008fff...
+SHA digest in image updated
+Compressed 20784 bytes to 13199...
+Writing at 0x00000000... (100 %)
+Wrote 20784 bytes (13199 compressed) at 0x00000000 in 0.3 seconds (effective 592.2 kbit/s)...
+Hash of data verified.
+Compressed 778736 bytes to 480900...
+Writing at 0x00010000... (3 %)
+Writing at 0x0001cc89... (6 %)
+Writing at 0x00025dc5... (10 %)
+Writing at 0x00031371... (13 %)
+Writing at 0x000376bf... (16 %)
+Writing at 0x0003dcf0... (20 %)
+Writing at 0x00043fc4... (23 %)
+Writing at 0x00049f9b... (26 %)
+Writing at 0x0004fbcc... (30 %)
+Writing at 0x000557ee... (33 %)
+Writing at 0x0005a8f3... (36 %)
+Writing at 0x0005ff72... (40 %)
+Writing at 0x00065735... (43 %)
+Writing at 0x0006ac2d... (46 %)
+Writing at 0x0007005c... (50 %)
+Writing at 0x000758c4... (53 %)
+Writing at 0x0007b8c0... (56 %)
+Writing at 0x0008117c... (60 %)
+Writing at 0x00086d55... (63 %)
+Writing at 0x0008ca88... (66 %)
+Writing at 0x00092338... (70 %)
+Writing at 0x00098149... (73 %)
+Writing at 0x0009dc1c... (76 %)
+Writing at 0x000a32fd... (80 %)
+Writing at 0x000ad158... (83 %)
+Writing at 0x000b3d1f... (86 %)
+Writing at 0x000ba343... (90 %)
+Writing at 0x000c0384... (93 %)
+Writing at 0x000c6c7b... (96 %)
+Writing at 0x000cbd0c... (100 %)
+Wrote 778736 bytes (480900 compressed) at 0x00010000 in 4.8 seconds (effective 1306.9 kbit/s)...
+Hash of data verified.
+Compressed 3072 bytes to 103...
+Writing at 0x00008000... (100 %)
+Wrote 3072 bytes (103 compressed) at 0x00008000 in 0.1 seconds (effective 235.1 kbit/s)...
+Hash of data verified.
+
+Leaving...
+Hard resetting via RTS pin...

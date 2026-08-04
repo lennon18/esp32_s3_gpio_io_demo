@@ -1,0 +1,59 @@
+menu "Door Controller Network and Safety Configuration"
+
+    config DOOR_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            Router WiFi name. ESP32-S3 only supports 2.4GHz WiFi.
+
+    config DOOR_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+        help
+            Router WiFi password. Leave empty only for open WiFi.
+
+    config DOOR_WIFI_MAX_RETRY
+        int "WiFi retry warning interval"
+        default 10
+        range 1 100
+        help
+            WiFi always reconnects. This value controls how often a warning is printed.
+
+    config DOOR_MQTT_BROKER_URI
+        string "MQTT broker URI"
+        default ""
+        help
+            Example: mqtt://192.168.1.10:1883. Leave empty to disable MQTT.
+
+    config DOOR_MQTT_USERNAME
+        string "MQTT username"
+        default ""
+
+    config DOOR_MQTT_PASSWORD
+        string "MQTT password"
+        default ""
+
+    config DOOR_DEVICE_ID
+        string "Cabinet device ID"
+        default "medicine_cabinet_01"
+        help
+            Used in topics such as cabinet/{device_id}/command.
+
+    config DOOR_MQTT_STATUS_INTERVAL_MS
+        int "MQTT periodic status interval (ms)"
+        default 5000
+        range 1000 60000
+
+    config DOOR_MQTT_RECONNECT_MS
+        int "MQTT reconnect interval (ms)"
+        default 5000
+        range 1000 60000
+
+    config DOOR_DIRECTION_SWITCH_DELAY_MS
+        int "Motor direction switch safety delay (ms)"
+        default 200
+        range 200 5000
+        help
+            Motor output remains stopped for at least this time before a new action starts.
+
+endmenu

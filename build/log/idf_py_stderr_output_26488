@@ -1,0 +1,7 @@
+CMake Error at run_serial_tool.cmake:67 (message):
+  
+  C:/Espressif/tools/python/v5.4.2/venv/Scripts/python.exe;;C:/Espressif/v5.4.2/esp-idf/components/esptool_py/esptool/esptool.py;--chip;esp32s3
+  failed.
+
+
+

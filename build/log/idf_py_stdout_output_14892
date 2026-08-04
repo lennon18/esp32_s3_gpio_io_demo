@@ -1,0 +1,81 @@
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x15 (USB_UART_CHIP_RESET),boot:0x8 (SPI_FAST_FLASH_BOOT)
+Saved PC:0x40378186
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce2820,len:0x1564
+load:0x403c8700,len:0x4
+load:0x403c8704,len:0xc80
+load:0x403cb700,len:0x2ee0
+entry 0x403c8914
+[0;32mI (26) boot: ESP-IDF v5.4.2 2nd stage bootloader[0m
+[0;32mI (26) boot: compile time Jul 22 2026 13:29:47[0m
+[0;32mI (27) boot: Multicore bootloader[0m
+[0;32mI (27) boot: chip revision: v0.2[0m
+[0;32mI (27) boot: efuse block revision: v1.4[0m
+[0;32mI (27) boot.esp32s3: Boot SPI Speed : 80MHz[0m
+[0;32mI (27) boot.esp32s3: SPI Mode       : DIO[0m
+[0;32mI (28) boot.esp32s3: SPI Flash Size : 2MB[0m
+[0;32mI (28) boot: Enabling RNG early entropy source...[0m
+[0;32mI (28) boot: Partition Table:[0m
+[0;32mI (28) boot: ## Label            Usage          Type ST Offset   Length[0m
+[0;32mI (29) boot:  0 nvs              WiFi data        01 02 00009000 00006000[0m
+[0;32mI (29) boot:  1 phy_init         RF data          01 01 0000f000 00001000[0m
+[0;32mI (29) boot:  2 factory          factory app      00 00 00010000 00100000[0m
+[0;32mI (30) boot: End of partition table[0m
+[0;32mI (30) esp_image: segment 0: paddr=00010020 vaddr=3c020020 size=0a0c0h ( 41152) map[0m
+[0;32mI (38) esp_image: segment 1: paddr=0001a0e8 vaddr=3fc92000 size=02918h ( 10520) load[0m
+[0;32mI (40) esp_image: segment 2: paddr=0001ca08 vaddr=40374000 size=03610h ( 13840) load[0m
+[0;32mI (44) esp_image: segment 3: paddr=00020020 vaddr=42000020 size=16a90h ( 92816) map[0m
+[0;32mI (61) esp_image: segment 4: paddr=00036ab8 vaddr=40377610 size=0a8fch ( 43260) load[0m
+[0;32mI (70) esp_image: segment 5: paddr=000413bc vaddr=600fe000 size=0001ch (    28) load[0m
+[0;32mI (76) boot: Loaded app from partition at offset 0x10000[0m
+[0;32mI (76) boot: Disabling RNG early entropy source...[0m
+[0;32mI (77) cpu_start: Multicore app[0m
+[0;32mI (86) cpu_start: Pro cpu start user code[0m
+[0;32mI (86) cpu_start: cpu freq: 160000000 Hz[0m
+[0;32mI (87) app_init: Application information:[0m
+[0;32mI (87) app_init: Project name:     esp32_s3_gpio_io_demo[0m
+[0;32mI (87) app_init: App version:      1[0m
+[0;32mI (87) app_init: Compile time:     Jul 22 2026 13:29:42[0m
+[0;32mI (87) app_init: ELF file SHA256:  285447461...[0m
+[0;32mI (87) app_init: ESP-IDF:          v5.4.2[0m
+[0;32mI (87) efuse_init: Min chip rev:     v0.0[0m
+[0;32mI (88) efuse_init: Max chip rev:     v0.99 [0m
+[0;32mI (88) efuse_init: Chip rev:         v0.2[0m
+[0;32mI (88) heap_init: Initializing. RAM available for dynamic allocation:[0m
+[0;32mI (88) heap_init: At 3FC951E0 len 00054530 (337 KiB): RAM[0m
+[0;32mI (89) heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM[0m
+[0;32mI (89) heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM[0m
+[0;32mI (89) heap_init: At 600FE01C len 00001FCC (7 KiB): RTCRAM[0m
+[0;32mI (90) spi_flash: detected chip: generic[0m
+[0;32mI (90) spi_flash: flash io: dio[0m
+[0;33mW (91) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.[0m
+[0;32mI (91) sleep_gpio: Configure to isolate all GPIO pins in sleep state[0m
+[0;32mI (92) sleep_gpio: Enable automatic switching of GPIO sleep configuration[0m
+[0;32mI (93) main_task: Started on CPU0[0m
+[0;32mI (103) main_task: Calling app_main()[0m
+[0;32mI (103) gpio: GPIO[1]| InputEn: 0| OutputEn: 1| OpenDrain: 0| Pullup: 0| Pulldown: 0| Intr:0 [0m
+[0;32mI (103) gpio: GPIO[2]| InputEn: 0| OutputEn: 1| OpenDrain: 0| Pullup: 0| Pulldown: 0| Intr:0 [0m
+[0;32mI (103) gpio: GPIO[3]| InputEn: 0| OutputEn: 1| OpenDrain: 0| Pullup: 0| Pulldown: 0| Intr:0 [0m
+[0;32mI (103) gpio: GPIO[8]| InputEn: 1| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 [0m
+[0;32mI (103) gpio: GPIO[9]| InputEn: 1| OutputEn: 0| OpenDrain: 0| Pullup: 1| Pulldown: 0| Intr:0 [0m
+[0;32mI (103) left_gpio_test: left GPIO-only motor test started[0m
+[0;32mI (103) left_gpio_test: GPIO1 is plain EN HIGH/LOW, not PWM[0m
+[0;32mI (103) left_gpio_test: status: open_limit=0, close_limit=0, EN=0, A=0, B=0[0m
+[0;32mI (103) left_gpio_test: commands: status, open, close, stop[0m
+[0;32mI (103) left_gpio_test: open/close output EN as plain HIGH, no PWM peripheral[0m
+[0;32mI (17923) left_gpio_test: command: open[0m
+[0;32mI (17923) left_gpio_test: OPEN: EN=1, A=1, B=0, run 2000 ms[0m
+[0;32mI (19923) left_gpio_test: OPEN stop[0m
+[0;32mI (19923) left_gpio_test: status: open_limit=0, close_limit=0, EN=0, A=0, B=0[0m
+[0;32mI (39563) left_gpio_test: command: close[0m
+[0;32mI (39563) left_gpio_test: CLOSE: EN=1, A=0, B=1, run 2000 ms[0m
+[0;32mI (41563) left_gpio_test: CLOSE stop[0m
+[0;32mI (41563) left_gpio_test: status: open_limit=0, close_limit=0, EN=0, A=0, B=0[0m
+[0;32mI (83803) left_gpio_test: command: stop[0m
+[0;32mI (83803) left_gpio_test: STOP[0m
+[0;32mI (83803) left_gpio_test: status: open_limit=0, close_limit=0, EN=0, A=0, B=0[0m
+[0;32mI (83863) left_gpio_test: command: status[0m
+[0;32mI (83863) left_gpio_test: status: open_limit=0, close_limit=0, EN=0, A=0, B=0[0m
