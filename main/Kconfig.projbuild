@@ -19,33 +19,34 @@ menu "Door Controller Network and Safety Configuration"
         help
             WiFi always reconnects. This value controls how often a warning is printed.
 
-    config DOOR_MQTT_BROKER_URI
-        string "MQTT broker URI"
+    config DOOR_TCP_SERVER_HOST
+        string "Robot computer TCP server address"
         default ""
         help
-            Example: mqtt://192.168.1.10:1883. Leave empty to disable MQTT.
+            IPv4 address or host name of the robot computer hotspot adapter.
+            Example: 192.168.137.1. Leave empty to disable remote commands.
 
-    config DOOR_MQTT_USERNAME
-        string "MQTT username"
-        default ""
-
-    config DOOR_MQTT_PASSWORD
-        string "MQTT password"
-        default ""
+    config DOOR_TCP_SERVER_PORT
+        int "Robot computer TCP server port"
+        default 5000
+        range 1 65535
+        help
+            One full-duplex TCP connection carries commands, replies, status,
+            faults, and online messages.
 
     config DOOR_DEVICE_ID
         string "Cabinet device ID"
         default "medicine_cabinet_01"
         help
-            Used in topics such as cabinet/{device_id}/command.
+            Included in every message sent to the robot computer.
 
-    config DOOR_MQTT_STATUS_INTERVAL_MS
-        int "MQTT periodic status interval (ms)"
+    config DOOR_TCP_STATUS_INTERVAL_MS
+        int "TCP periodic status interval (ms)"
         default 5000
         range 1000 60000
 
-    config DOOR_MQTT_RECONNECT_MS
-        int "MQTT reconnect interval (ms)"
+    config DOOR_TCP_RECONNECT_MS
+        int "TCP reconnect interval (ms)"
         default 5000
         range 1000 60000
 
@@ -55,5 +56,154 @@ menu "Door Controller Network and Safety Configuration"
         range 200 5000
         help
             Motor output remains stopped for at least this time before a new action starts.
+
+    config DOOR_LIMIT_ACTIVE_LEVEL
+        int "Limit switch active GPIO level"
+        default 1
+        range 0 1
+        help
+            NC wiring used by this project is active high: COM to GND, NC to GPIO with pull-up.
+
+    config DOOR_LIMIT_DEBOUNCE_MS
+        int "Limit switch debounce time (ms)"
+        default 50
+        range 20 50
+
+    config DOOR_LEFT_OPEN_USES_A
+        int "Left door open direction: 1=A, 0=B"
+        default 1
+        range 0 1
+        help
+            Closing always uses the opposite BTS7960 direction input.
+
+    config DOOR_RIGHT_OPEN_USES_A
+        int "Right door open direction: 1=A, 0=B"
+        default 1
+        range 0 1
+        help
+            Closing always uses the opposite BTS7960 direction input.
+
+    config DOOR_LEFT_OPEN_SPEED_PERCENT
+        int "Left door opening PWM (%)"
+        default 100
+        range 1 100
+
+    config DOOR_LEFT_CLOSE_SPEED_PERCENT
+        int "Left door closing PWM (%)"
+        default 100
+        range 1 100
+
+    config DOOR_RIGHT_OPEN_SPEED_PERCENT
+        int "Right door opening PWM (%)"
+        default 100
+        range 1 100
+
+    config DOOR_RIGHT_CLOSE_SPEED_PERCENT
+        int "Right door closing PWM (%)"
+        default 100
+        range 1 100
+
+    config DOOR_LEFT_OPEN_TIMEOUT_MS
+        int "Left door opening timeout (ms)"
+        default 10000
+        range 1000 60000
+
+    config DOOR_LEFT_CLOSE_TIMEOUT_MS
+        int "Left door closing timeout (ms)"
+        default 10000
+        range 1000 60000
+
+    config DOOR_RIGHT_OPEN_TIMEOUT_MS
+        int "Right door opening timeout (ms)"
+        default 10000
+        range 1000 60000
+
+    config DOOR_RIGHT_CLOSE_TIMEOUT_MS
+        int "Right door closing timeout (ms)"
+        default 10000
+        range 1000 60000
+
+    config DOOR_ESTOP_ENABLED
+        int "Emergency-stop auxiliary input enabled (1=yes)"
+        default 1
+        range 0 1
+
+    config DOOR_ESTOP_GPIO
+        int "Emergency-stop auxiliary input GPIO"
+        default 14
+        range 0 48
+        help
+            Default NC wiring: COM to GND and NC to GPIO14 with internal pull-up.
+
+    config DOOR_ESTOP_ACTIVE_LEVEL
+        int "Emergency-stop active GPIO level"
+        default 1
+        range 0 1
+
+    config DOOR_ESTOP_DEBOUNCE_MS
+        int "Emergency-stop software debounce time (ms)"
+        default 30
+        range 20 50
+
+    config DOOR_CURRENT_PROTECTION_ENABLED
+        int "ADC current protection enabled (1=yes)"
+        default 1
+        range 0 1
+        help
+            Uses one shared sensor because only one motor can run. Calibrate all thresholds on the real mechanism.
+
+    config DOOR_CURRENT_SENSE_GPIO
+        int "Shared current-sense ADC GPIO"
+        default 7
+        range 1 10
+        help
+            ADC1 is required so WiFi cannot interrupt safety sampling. GPIO7 is
+            the only unused ADC1 pin in the default pin assignment.
+
+    config DOOR_CURRENT_BASELINE_SAMPLES
+        int "Current zero-baseline sample count"
+        default 64
+        range 16 256
+
+    config DOOR_CURRENT_BASELINE_MAX_SPREAD
+        int "Maximum zero-baseline ADC spread"
+        default 150
+        range 10 1000
+        help
+            Motion is blocked if the idle samples are noisier than this value.
+
+    config DOOR_CURRENT_STARTUP_BLANK_MS
+        int "Normal overcurrent startup blanking time (ms)"
+        default 250
+        range 200 300
+        help
+            The hard-overcurrent threshold remains active during this interval.
+
+    config DOOR_OVERCURRENT_THRESHOLD_RAW
+        int "Opening overcurrent delta threshold (ADC counts)"
+        default 800
+        range 1 4095
+
+    config DOOR_ANTI_PINCH_THRESHOLD_RAW
+        int "Closing anti-pinch delta threshold (ADC counts)"
+        default 500
+        range 1 4095
+
+    config DOOR_HARD_OVERCURRENT_THRESHOLD_RAW
+        int "Hard overcurrent delta threshold (ADC counts)"
+        default 1400
+        range 1 4095
+        help
+            Checked immediately and never hidden by startup blanking.
+
+    config DOOR_OVERCURRENT_DURATION_MS
+        int "Overcurrent persistence time (ms)"
+        default 100
+        range 10 1000
+
+    config DOOR_ANTI_PINCH_REVERSE_MS
+        int "Anti-pinch opening reversal time (ms)"
+        default 750
+        range 500 1000
 
 endmenu

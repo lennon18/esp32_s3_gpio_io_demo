@@ -424,7 +424,7 @@ void oled_display_run_self_test(void)
     oled_display_show_message("门控系统", "准备就绪", "等待命令");
 }
 
-/* 显示动作进行中，例如：双门 / 开门中。 */
+/* 显示动作进行中，例如：单门 / 开门中。 */
 void oled_display_show_door_running(const char *door, const char *action)
 {
     char line[32];
@@ -433,7 +433,7 @@ void oled_display_show_door_running(const char *door, const char *action)
     oled_display_show_message(door, line, "");
 }
 
-/* 显示动作成功，例如：左门 / 开门成功 / 限位正常。 */
+/* 显示动作成功，例如：单门 / 开门成功 / 限位正常。 */
 void oled_display_show_door_ok(const char *door, const char *action)
 {
     char line[32];
@@ -442,7 +442,7 @@ void oled_display_show_door_ok(const char *door, const char *action)
     oled_display_show_message(door, line, "限位正常");
 }
 
-/* 显示动作失败，例如：右门 / 关门失败 / 限位故障。 */
+/* 显示动作失败，例如：单门 / 关门失败 / 限位故障。 */
 void oled_display_show_door_fault(const char *door, const char *action)
 {
     char line[32];

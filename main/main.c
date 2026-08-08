@@ -6,23 +6,23 @@
 #include "command_router.h"
 #include "door_common.h"
 #include "door_controller.h"
+#include "door_safety.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "left_door.h"
-#include "mqtt_comm.h"
 #include "oled_display.h"
-#include "right_door.h"
+#include "tcp_comm.h"
 #include "wifi_sta.h"
 
 /*
  * main.c 只负责编排模块：
  * 1. 初始化配置、GPIO/PWM、OLED 和安全控制器；
- * 2. 启动 Wi-Fi、MQTT；
+ * 2. 启动 Wi-Fi、机器人 TCP 长连接；
  * 3. 把串口文本交给统一命令路由。
  *
- * 电机动作、安全互锁、MQTT JSON 和状态上报分别由独立模块负责。
+ * 电机动作、安全互锁、TCP JSON 和状态上报分别由独立模块负责。
  */
 
 static const char *TAG = "door_main";
@@ -34,9 +34,9 @@ static const char *TAG = "door_main";
 static void print_serial_help(void)
 {
     ESP_LOGI(TAG,
-             "commands: status, lopen, lclose, ropen, rclose, stop, reset, oledtest");
+             "commands: status, netstatus, safety, open, close, stop, reset, oledtest");
     ESP_LOGI(TAG,
-             "safety: open/close dual-door commands are disabled; only one motor may run");
+             "single-door mode: open/close control the GPIO1/2/3 motor and GPIO8/9 limits");
 }
 
 static void serial_command_task(void *arg)
@@ -84,6 +84,42 @@ static void serial_command_task(void *arg)
                 continue;
             }
 
+            if (strcmp(line, "netstatus") == 0) {
+                const app_config_t *config = app_config_get();
+                ESP_LOGI(TAG,
+                         "network: wifi=%s, tcp=%s, server=%s:%lu, config_valid=%s, device_id=%s",
+                         wifi_sta_is_connected() ? "connected" : "disconnected",
+                         tcp_comm_is_connected() ? "ready" : "not_ready",
+                         config->tcp_server_host[0] != '\0'
+                             ? config->tcp_server_host
+                             : "<disabled>",
+                         (unsigned long)config->tcp_server_port,
+                         app_config_is_valid() ? "yes" : "no",
+                         config->device_id);
+                continue;
+            }
+
+            if (strcmp(line, "safety") == 0) {
+                if (door_controller_is_busy()) {
+                    ESP_LOGW(TAG, "safety diagnostic rejected while a door is moving");
+                    continue;
+                }
+
+                int current_delta = 0;
+                esp_err_t current_result =
+                    door_safety_read_current_delta(&current_delta);
+                ESP_LOGI(TAG,
+                         "safety: config_valid=%s, estop_ready=%s, estop_active=%s, current_ready=%s, baseline=%d, delta=%d, read=%s",
+                         app_config_is_valid() ? "yes" : "no",
+                         door_safety_estop_is_ready() ? "yes" : "no",
+                         door_safety_estop_is_active() ? "yes" : "no",
+                         door_safety_current_is_ready() ? "yes" : "no",
+                         door_safety_current_baseline_raw(),
+                         current_delta,
+                         esp_err_to_name(current_result));
+                continue;
+            }
+
             if (!command_router_handle_serial(line)) {
                 ESP_LOGW(TAG, "unknown command: %s", line);
                 print_serial_help();
@@ -111,10 +147,11 @@ static void serial_command_task(void *arg)
 
 void app_main(void)
 {
-    /* 上电第一原则：先配置硬件并确保两路电机输出全部为停止。 */
+    /* 上电第一原则：先确保当前电机输出停止，再做可能耗时的 NVS 初始化。 */
+    door_hw_init_single(&g_left_door);
+    door_stop(&g_left_door);
     app_config_init();
-    door_hw_init(&g_left_door, &g_right_door);
-    door_stop_all(&g_left_door, &g_right_door);
+    door_safety_init(&g_left_door, NULL);
 
     oled_display_init();
     oled_display_show_message("门控系统", "准备就绪", "等待命令");
@@ -126,7 +163,7 @@ void app_main(void)
     command_router_init();
 
     wifi_sta_start();
-    mqtt_comm_start(command_router_handle_mqtt);
+    tcp_comm_start(command_router_handle_tcp);
 
     BaseType_t created = xTaskCreate(serial_command_task,
                                      "serial_command",

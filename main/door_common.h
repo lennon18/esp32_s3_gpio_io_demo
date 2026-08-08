@@ -15,17 +15,15 @@
 #define DOOR_PWM_RESOLUTION LEDC_TIMER_10_BIT
 #define DOOR_PWM_MAX_DUTY 1023
 
-/* 电机软启动参数：每 40ms 增加 10% PWM，减少启动瞬间抖动。 */
-#define DOOR_SOFT_START_STEP_PERCENT 10
-#define DOOR_SOFT_START_STEP_MS 40
+/* 电机软启动参数：每 20ms 增加 25% PWM，减少启动瞬间抖动。 */
+#define DOOR_SOFT_START_STEP_PERCENT 25
+#define DOOR_SOFT_START_STEP_MS 20
 
 /*
  * NC 常闭限位接线：
  * COM -> GND，NC -> GPIO，ESP32 内部开启上拉。
  * 未按下读 0，按下后 NC 断开，GPIO 被上拉读 1。
  */
-#define DOOR_LIMIT_ACTIVE_LEVEL 1
-#define DOOR_LIMIT_DEBOUNCE_MS 50
 #define DOOR_LIMIT_POLL_MS 10
 #define DOOR_LIMIT_WATCH_POLL_MS 20
 
@@ -54,7 +52,7 @@ typedef struct {
     int timeout_ms;
 } door_action_t;
 
-void door_hw_init(door_t *left, door_t *right);
+void door_hw_init_single(door_t *door);
 
 void door_request_stop(void);
 void door_clear_stop_request(void);
@@ -65,4 +63,3 @@ bool door_limit_is_active(gpio_num_t gpio);
 int door_speed_percent_to_duty(int percent);
 void door_set_motor(door_t *door, int pwm_duty, int a_level, int b_level);
 void door_stop(door_t *door);
-void door_stop_all(door_t *left, door_t *right);

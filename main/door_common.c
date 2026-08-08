@@ -2,12 +2,17 @@
 
 #include <stdatomic.h>
 
+#include "app_config.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "door_common";
 
 static atomic_bool s_stop_requested = ATOMIC_VAR_INIT(false);
+static SemaphoreHandle_t s_motor_mutex;
+static door_t *s_active_door;
 
 int door_speed_percent_to_duty(int percent)
 {
@@ -37,11 +42,14 @@ bool door_stop_requested(void)
 
 bool door_limit_is_active(gpio_num_t gpio)
 {
-    return gpio_get_level(gpio) == DOOR_LIMIT_ACTIVE_LEVEL;
+    return gpio_get_level(gpio) ==
+           (int)app_config_get()->limit_active_level;
 }
 
 void door_set_motor(door_t *door, int pwm_duty, int a_level, int b_level)
 {
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
+
     if (pwm_duty < 0) {
         pwm_duty = 0;
     } else if (pwm_duty > DOOR_PWM_MAX_DUTY) {
@@ -57,6 +65,31 @@ void door_set_motor(door_t *door, int pwm_duty, int a_level, int b_level)
         pwm_duty = 0;
         a_level = 0;
         b_level = 0;
+    }
+
+    if (pwm_duty > 0 && door_stop_requested()) {
+        pwm_duty = 0;
+        a_level = 0;
+        b_level = 0;
+    }
+
+    if (pwm_duty > 0 &&
+        s_active_door != NULL &&
+        s_active_door != door) {
+        ESP_LOGE(TAG,
+                 "motor interlock rejected %s while %s is active",
+                 door->name,
+                 s_active_door->name);
+        pwm_duty = 0;
+        a_level = 0;
+        b_level = 0;
+        door_request_stop();
+    }
+
+    if (pwm_duty > 0) {
+        s_active_door = door;
+    } else if (s_active_door == door) {
+        s_active_door = NULL;
     }
 
     door->pwm_duty = pwm_duty;
@@ -77,10 +110,13 @@ void door_set_motor(door_t *door, int pwm_duty, int a_level, int b_level)
         ESP_ERROR_CHECK(ledc_set_duty(DOOR_PWM_MODE, door->pwm_channel, (uint32_t)door->pwm_duty));
         ESP_ERROR_CHECK(ledc_update_duty(DOOR_PWM_MODE, door->pwm_channel));
     }
+
+    xSemaphoreGive(s_motor_mutex);
 }
 
 void door_stop(door_t *door)
 {
+    xSemaphoreTake(s_motor_mutex, portMAX_DELAY);
     /*
      * 硬停止：PWM 和 A/B 方向脚全部拉低。
      * 这块电机驱动板不能只靠 PWM=0 停机，否则可能继续运动。
@@ -92,28 +128,10 @@ void door_stop(door_t *door)
     ESP_ERROR_CHECK(ledc_stop(DOOR_PWM_MODE, door->pwm_channel, 0));
     ESP_ERROR_CHECK(gpio_set_level(door->a_gpio, 0));
     ESP_ERROR_CHECK(gpio_set_level(door->b_gpio, 0));
-}
-
-void door_stop_all(door_t *left, door_t *right)
-{
-    /*
-     * 同时停止左右电机：先把两个 PWM 都关掉，再拉低所有方向脚。
-     * 这样可以减少左门先停、右门仍然带电时产生的抖动。
-     */
-    left->pwm_duty = 0;
-    left->a_level = 0;
-    left->b_level = 0;
-    right->pwm_duty = 0;
-    right->a_level = 0;
-    right->b_level = 0;
-
-    ESP_ERROR_CHECK(ledc_stop(DOOR_PWM_MODE, left->pwm_channel, 0));
-    ESP_ERROR_CHECK(ledc_stop(DOOR_PWM_MODE, right->pwm_channel, 0));
-
-    ESP_ERROR_CHECK(gpio_set_level(left->a_gpio, 0));
-    ESP_ERROR_CHECK(gpio_set_level(left->b_gpio, 0));
-    ESP_ERROR_CHECK(gpio_set_level(right->a_gpio, 0));
-    ESP_ERROR_CHECK(gpio_set_level(right->b_gpio, 0));
+    if (s_active_door == door) {
+        s_active_door = NULL;
+    }
+    xSemaphoreGive(s_motor_mutex);
 }
 
 static void configure_pwm_channel(const door_t *door)
@@ -130,13 +148,14 @@ static void configure_pwm_channel(const door_t *door)
     ESP_ERROR_CHECK(ledc_channel_config(&channel));
 }
 
-void door_hw_init(door_t *left, door_t *right)
+void door_hw_init_single(door_t *door)
 {
+    s_motor_mutex = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(s_motor_mutex == NULL ? ESP_ERR_NO_MEM : ESP_OK);
+
     gpio_config_t dir_gpio = {
-        .pin_bit_mask = (1ULL << left->a_gpio) |
-                        (1ULL << left->b_gpio) |
-                        (1ULL << right->a_gpio) |
-                        (1ULL << right->b_gpio),
+        .pin_bit_mask = (1ULL << door->a_gpio) |
+                        (1ULL << door->b_gpio),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -153,14 +172,11 @@ void door_hw_init(door_t *left, door_t *right)
     };
     ESP_ERROR_CHECK(ledc_timer_config(&pwm_timer));
 
-    configure_pwm_channel(left);
-    configure_pwm_channel(right);
+    configure_pwm_channel(door);
 
     gpio_config_t limit_gpio = {
-        .pin_bit_mask = (1ULL << left->open_limit_gpio) |
-                        (1ULL << left->close_limit_gpio) |
-                        (1ULL << right->open_limit_gpio) |
-                        (1ULL << right->close_limit_gpio),
+        .pin_bit_mask = (1ULL << door->open_limit_gpio) |
+                        (1ULL << door->close_limit_gpio),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,

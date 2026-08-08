@@ -1,5 +1,7 @@
 #include "left_door.h"
 
+#include "app_config.h"
+
 /*
  * 左门硬件接线：
  * GPIO1 = PWM 调速
@@ -15,17 +17,7 @@
 #define LEFT_CLOSE_LIMIT_GPIO GPIO_NUM_9
 #define LEFT_PWM_CHANNEL LEDC_CHANNEL_0
 
-/* 左门速度和运行时间在这里改。速度范围 0~100，时间单位 ms。 */
-#define LEFT_OPEN_SPEED_PERCENT 100
-#define LEFT_CLOSE_SPEED_PERCENT 100
-#define LEFT_OPEN_RUN_MS 8000
-#define LEFT_CLOSE_RUN_MS 8000
-
-/* 如果左门实际方向反了，只交换对应动作的 A/B 电平。 */
-#define LEFT_OPEN_A_LEVEL 1
-#define LEFT_OPEN_B_LEVEL 0
-#define LEFT_CLOSE_A_LEVEL 0
-#define LEFT_CLOSE_B_LEVEL 1
+/* 方向、速度和超时由 app_config 的 menuconfig/NVS 参数提供。 */
 
 door_t g_left_door = {
     .name = "LEFT",
@@ -37,30 +29,36 @@ door_t g_left_door = {
     .pwm_channel = LEFT_PWM_CHANNEL,
 };
 
-static const door_action_t s_left_open_action = {
+static door_action_t s_left_open_action = {
     .name = "OPEN",
-    .speed_percent = LEFT_OPEN_SPEED_PERCENT,
-    .a_level = LEFT_OPEN_A_LEVEL,
-    .b_level = LEFT_OPEN_B_LEVEL,
     .limit_gpio = LEFT_OPEN_LIMIT_GPIO,
-    .timeout_ms = LEFT_OPEN_RUN_MS,
 };
 
-static const door_action_t s_left_close_action = {
+static door_action_t s_left_close_action = {
     .name = "CLOSE",
-    .speed_percent = LEFT_CLOSE_SPEED_PERCENT,
-    .a_level = LEFT_CLOSE_A_LEVEL,
-    .b_level = LEFT_CLOSE_B_LEVEL,
     .limit_gpio = LEFT_CLOSE_LIMIT_GPIO,
-    .timeout_ms = LEFT_CLOSE_RUN_MS,
 };
 
 const door_action_t *left_door_open_action(void)
 {
+    const app_config_t *config = app_config_get();
+    s_left_open_action.speed_percent =
+        (int)config->left_open_speed_percent;
+    s_left_open_action.a_level = config->left_open_uses_a ? 1 : 0;
+    s_left_open_action.b_level = config->left_open_uses_a ? 0 : 1;
+    s_left_open_action.timeout_ms =
+        (int)config->left_open_timeout_ms;
     return &s_left_open_action;
 }
 
 const door_action_t *left_door_close_action(void)
 {
+    const app_config_t *config = app_config_get();
+    s_left_close_action.speed_percent =
+        (int)config->left_close_speed_percent;
+    s_left_close_action.a_level = config->left_open_uses_a ? 0 : 1;
+    s_left_close_action.b_level = config->left_open_uses_a ? 1 : 0;
+    s_left_close_action.timeout_ms =
+        (int)config->left_close_timeout_ms;
     return &s_left_close_action;
 }

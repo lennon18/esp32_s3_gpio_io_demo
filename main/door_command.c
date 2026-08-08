@@ -8,17 +8,13 @@ door_command_type_t door_command_from_name(const char *name)
         return DOOR_COMMAND_INVALID;
     }
 
-    if (strcmp(name, "open_left") == 0) {
-        return DOOR_COMMAND_OPEN_LEFT;
+    if (strcmp(name, "open") == 0 ||
+        strcmp(name, "open_left") == 0) {
+        return DOOR_COMMAND_OPEN;
     }
-    if (strcmp(name, "open_right") == 0) {
-        return DOOR_COMMAND_OPEN_RIGHT;
-    }
-    if (strcmp(name, "close_left") == 0) {
-        return DOOR_COMMAND_CLOSE_LEFT;
-    }
-    if (strcmp(name, "close_right") == 0) {
-        return DOOR_COMMAND_CLOSE_RIGHT;
+    if (strcmp(name, "close") == 0 ||
+        strcmp(name, "close_left") == 0) {
+        return DOOR_COMMAND_CLOSE;
     }
     if (strcmp(name, "stop") == 0) {
         return DOOR_COMMAND_STOP;
@@ -36,14 +32,10 @@ door_command_type_t door_command_from_name(const char *name)
 const char *door_command_name(door_command_type_t command)
 {
     switch (command) {
-    case DOOR_COMMAND_OPEN_LEFT:
-        return "open_left";
-    case DOOR_COMMAND_OPEN_RIGHT:
-        return "open_right";
-    case DOOR_COMMAND_CLOSE_LEFT:
-        return "close_left";
-    case DOOR_COMMAND_CLOSE_RIGHT:
-        return "close_right";
+    case DOOR_COMMAND_OPEN:
+        return "open";
+    case DOOR_COMMAND_CLOSE:
+        return "close";
     case DOOR_COMMAND_STOP:
         return "stop";
     case DOOR_COMMAND_RESET_FAULT:
@@ -58,10 +50,8 @@ const char *door_command_name(door_command_type_t command)
 
 bool door_command_is_motion(door_command_type_t command)
 {
-    return command == DOOR_COMMAND_OPEN_LEFT ||
-           command == DOOR_COMMAND_OPEN_RIGHT ||
-           command == DOOR_COMMAND_CLOSE_LEFT ||
-           command == DOOR_COMMAND_CLOSE_RIGHT;
+    return command == DOOR_COMMAND_OPEN ||
+           command == DOOR_COMMAND_CLOSE;
 }
 
 const char *door_result_code_name(door_result_code_t code)
@@ -81,6 +71,14 @@ const char *door_result_code_name(door_result_code_t code)
         return "OPEN_TIMEOUT";
     case DOOR_RESULT_CLOSE_TIMEOUT:
         return "CLOSE_TIMEOUT";
+    case DOOR_RESULT_OVERCURRENT:
+        return "OVERCURRENT";
+    case DOOR_RESULT_ANTI_PINCH:
+        return "ANTI_PINCH";
+    case DOOR_RESULT_ESTOP_ACTIVE:
+        return "ESTOP_ACTIVE";
+    case DOOR_RESULT_SAFETY_UNAVAILABLE:
+        return "SAFETY_UNAVAILABLE";
     case DOOR_RESULT_POSITION_UNKNOWN:
         return "POSITION_UNKNOWN";
     case DOOR_RESULT_STOPPED:
@@ -97,6 +95,10 @@ const char *door_result_code_name(door_result_code_t code)
         return "RETAIN_NOT_ALLOWED";
     case DOOR_RESULT_QOS_1_REQUIRED:
         return "QOS_1_REQUIRED";
+    case DOOR_RESULT_INTERRUPTED:
+        return "INTERRUPTED";
+    case DOOR_RESULT_PERSISTENCE_ERROR:
+        return "PERSISTENCE_ERROR";
     case DOOR_RESULT_INTERNAL_ERROR:
     default:
         return "INTERNAL_ERROR";

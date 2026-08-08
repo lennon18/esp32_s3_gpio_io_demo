@@ -1,5 +1,6 @@
 #include "command_router.h"
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,11 +13,17 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "mqtt_comm.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "tcp_comm.h"
 
 static const char *TAG = "command_router";
 
-#define COMMAND_CACHE_SIZE 16
+#define COMMAND_CACHE_SIZE 32
+#define COMMAND_HISTORY_VERSION 1
+#define COMMAND_REPLY_DEADLINE_MS 200
+
+static const char *COMMAND_HISTORY_NAMESPACE = "cmd_history";
 
 typedef enum {
     CACHE_STAGE_EMPTY = 0,
@@ -33,10 +40,119 @@ typedef struct {
     door_result_code_t code;
 } command_cache_entry_t;
 
+typedef struct {
+    uint8_t version;
+    uint8_t stage;
+    uint16_t code;
+    char cmd_id[DOOR_CMD_ID_MAX_LEN + 1];
+} persistent_command_entry_t;
+
 static SemaphoreHandle_t s_cache_mutex;
 static command_cache_entry_t s_cache[COMMAND_CACHE_SIZE];
 static size_t s_cache_replace_index;
 static uint32_t s_serial_sequence;
+static nvs_handle_t s_history_handle;
+static bool s_history_ready;
+
+static void history_key(size_t index, char *key, size_t key_size)
+{
+    snprintf(key, key_size, "cmd_%02u", (unsigned)index);
+}
+
+/* Caller must hold s_cache_mutex. */
+static bool persist_cache_entry_locked(command_cache_entry_t *entry)
+{
+    if (!s_history_ready || entry == NULL) {
+        return false;
+    }
+
+    ptrdiff_t index = entry - s_cache;
+    if (index < 0 || index >= COMMAND_CACHE_SIZE) {
+        return false;
+    }
+
+    persistent_command_entry_t stored = {
+        .version = COMMAND_HISTORY_VERSION,
+        .stage = (uint8_t)entry->stage,
+        .code = (uint16_t)entry->code,
+    };
+    snprintf(stored.cmd_id, sizeof(stored.cmd_id), "%s", entry->cmd_id);
+
+    char key[8];
+    history_key((size_t)index, key, sizeof(key));
+    esp_err_t err = nvs_set_blob(s_history_handle,
+                                 key,
+                                 &stored,
+                                 sizeof(stored));
+    if (err == ESP_OK) {
+        err = nvs_commit(s_history_handle);
+    }
+    if (err != ESP_OK) {
+        s_history_ready = false;
+        ESP_LOGE(TAG,
+                 "command history write failed; robot TCP motion disabled: %s",
+                 esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+static void load_command_history(void)
+{
+    esp_err_t err = nvs_open(COMMAND_HISTORY_NAMESPACE,
+                             NVS_READWRITE,
+                             &s_history_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG,
+                 "command history unavailable; robot TCP motion disabled: %s",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    s_history_ready = true;
+    for (size_t i = 0; i < COMMAND_CACHE_SIZE; ++i) {
+        char key[8];
+        history_key(i, key, sizeof(key));
+        persistent_command_entry_t stored = {0};
+        size_t size = sizeof(stored);
+        err = nvs_get_blob(s_history_handle, key, &stored, &size);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            continue;
+        }
+        if (err != ESP_OK ||
+            size != sizeof(stored) ||
+            stored.version != COMMAND_HISTORY_VERSION ||
+            stored.stage < CACHE_STAGE_ACCEPTED ||
+            stored.stage > CACHE_STAGE_REJECTED ||
+            stored.code > DOOR_RESULT_INTERNAL_ERROR ||
+            stored.cmd_id[0] == '\0' ||
+            stored.cmd_id[DOOR_CMD_ID_MAX_LEN] != '\0') {
+            s_history_ready = false;
+            ESP_LOGE(TAG,
+                     "command history slot %u is invalid; robot TCP motion disabled",
+                     (unsigned)i);
+            return;
+        }
+
+        command_cache_entry_t *entry = &s_cache[i];
+        entry->used = true;
+        snprintf(entry->cmd_id, sizeof(entry->cmd_id), "%s", stored.cmd_id);
+        entry->stage = (cache_stage_t)stored.stage;
+        entry->code = (door_result_code_t)stored.code;
+
+        if (entry->stage == CACHE_STAGE_ACCEPTED) {
+            entry->stage = CACHE_STAGE_FAILED;
+            entry->code = DOOR_RESULT_INTERRUPTED;
+            if (!persist_cache_entry_locked(entry)) {
+                return;
+            }
+        }
+    }
+
+    ESP_LOGI(TAG,
+             "persistent command history ready; slots=%d",
+             COMMAND_CACHE_SIZE);
+}
 
 static const char *cache_stage_name(cache_stage_t stage)
 {
@@ -109,10 +225,11 @@ static command_cache_entry_t *allocate_cache_entry_locked(
     return NULL;
 }
 
-static void cache_set(const char *cmd_id,
+static bool cache_set(const char *cmd_id,
                       cache_stage_t stage,
                       door_result_code_t code)
 {
+    bool persisted = false;
     xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
     command_cache_entry_t *entry =
         find_cache_entry_locked(cmd_id);
@@ -123,9 +240,11 @@ static void cache_set(const char *cmd_id,
     if (entry != NULL) {
         entry->stage = stage;
         entry->code = code;
+        persisted = persist_cache_entry_locked(entry);
     }
 
     xSemaphoreGive(s_cache_mutex);
+    return persisted;
 }
 
 static bool republish_duplicate_if_found(const char *cmd_id)
@@ -148,22 +267,22 @@ static bool republish_duplicate_if_found(const char *cmd_id)
         ESP_LOGW(TAG,
                  "duplicate cmd_id=%s; action will not execute again",
                  cmd_id);
-        mqtt_comm_publish_reply(cmd_id,
-                                cache_stage_name(stage),
-                                door_result_code_name(code));
+        tcp_comm_publish_reply(cmd_id,
+                               cache_stage_name(stage),
+                               door_result_code_name(code));
     }
 
     return found;
 }
 
-static void publish_mqtt_stage(const door_command_request_t *request,
-                               cache_stage_t stage,
-                               door_result_code_t code)
+static void publish_tcp_stage(const door_command_request_t *request,
+                              cache_stage_t stage,
+                              door_result_code_t code)
 {
     cache_set(request->cmd_id, stage, code);
-    mqtt_comm_publish_reply(request->cmd_id,
-                            cache_stage_name(stage),
-                            door_result_code_name(code));
+    tcp_comm_publish_reply(request->cmd_id,
+                           cache_stage_name(stage),
+                           door_result_code_name(code));
 }
 
 static void controller_complete_callback(
@@ -175,8 +294,8 @@ static void controller_complete_callback(
             ? CACHE_STAGE_COMPLETED
             : CACHE_STAGE_FAILED;
 
-    if (request->source == DOOR_COMMAND_SOURCE_MQTT) {
-        publish_mqtt_stage(request, stage, result);
+    if (request->source == DOOR_COMMAND_SOURCE_TCP) {
+        publish_tcp_stage(request, stage, result);
     } else {
         ESP_LOGI(TAG,
                  "serial command %s completed: %s",
@@ -184,7 +303,7 @@ static void controller_complete_callback(
                  door_result_code_name(result));
     }
 
-    mqtt_comm_publish_status_now();
+    tcp_comm_publish_status_now();
 }
 
 static void log_current_status(void)
@@ -193,14 +312,13 @@ static void log_current_status(void)
     door_status_get(&status);
 
     ESP_LOGI(TAG,
-             "status: left=%s, right=%s, motor=%s, faults=0x%08lx",
+             "status: door=%s, motor=%s, faults=0x%08lx",
              door_position_name(status.left),
-             door_position_name(status.right),
              door_motor_state_name(status.motor),
              (unsigned long)status.faults);
 }
 
-static void process_mqtt_request(
+static void process_tcp_request(
     const door_command_request_t *request)
 {
     if (door_command_is_motion(request->type)) {
@@ -210,6 +328,32 @@ static void process_mqtt_request(
         xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
         command_cache_entry_t *entry =
             allocate_cache_entry_locked(request->cmd_id);
+        if (entry == NULL) {
+            tcp_comm_publish_reply(
+                request->cmd_id,
+                "rejected",
+                door_result_code_name(DOOR_RESULT_PERSISTENCE_ERROR));
+            xSemaphoreGive(s_cache_mutex);
+            return;
+        }
+
+        /*
+         * Persist the id before queueing any motor action. If power is lost
+         * after this point, boot recovery converts it to failed/INTERRUPTED.
+         */
+        entry->stage = CACHE_STAGE_ACCEPTED;
+        entry->code = DOOR_RESULT_INTERRUPTED;
+        if (!persist_cache_entry_locked(entry)) {
+            entry->stage = CACHE_STAGE_REJECTED;
+            entry->code = DOOR_RESULT_PERSISTENCE_ERROR;
+            tcp_comm_publish_reply(
+                request->cmd_id,
+                "rejected",
+                door_result_code_name(DOOR_RESULT_PERSISTENCE_ERROR));
+            xSemaphoreGive(s_cache_mutex);
+            return;
+        }
+
         door_result_code_t result =
             door_controller_submit(request);
 
@@ -218,13 +362,16 @@ static void process_mqtt_request(
                                ? CACHE_STAGE_ACCEPTED
                                : CACHE_STAGE_REJECTED;
             entry->code = result;
+            if (result != DOOR_RESULT_OK) {
+                persist_cache_entry_locked(entry);
+            }
         }
 
         /*
          * 在释放缓存锁之前发布 accepted/rejected。控制任务的完成回调也需要
          * 获取同一把锁，因此可以保证极短动作也不会先发布 completed。
          */
-        mqtt_comm_publish_reply(
+        tcp_comm_publish_reply(
             request->cmd_id,
             result == DOOR_RESULT_OK ? "accepted" : "rejected",
             door_result_code_name(result));
@@ -234,50 +381,50 @@ static void process_mqtt_request(
 
     switch (request->type) {
     case DOOR_COMMAND_STOP:
-        publish_mqtt_stage(request,
-                           CACHE_STAGE_ACCEPTED,
-                           DOOR_RESULT_OK);
         door_controller_stop_now();
-        publish_mqtt_stage(request,
-                           CACHE_STAGE_COMPLETED,
-                           DOOR_RESULT_OK);
-        mqtt_comm_publish_status_now();
+        publish_tcp_stage(request,
+                          CACHE_STAGE_ACCEPTED,
+                          DOOR_RESULT_OK);
+        publish_tcp_stage(request,
+                          CACHE_STAGE_COMPLETED,
+                          DOOR_RESULT_OK);
+        tcp_comm_publish_status_now();
         break;
 
     case DOOR_COMMAND_RESET_FAULT: {
         door_result_code_t result =
             door_controller_reset_faults();
         if (result != DOOR_RESULT_OK) {
-            publish_mqtt_stage(request,
-                               CACHE_STAGE_REJECTED,
-                               result);
+            publish_tcp_stage(request,
+                              CACHE_STAGE_REJECTED,
+                              result);
             break;
         }
 
-        publish_mqtt_stage(request,
-                           CACHE_STAGE_ACCEPTED,
-                           DOOR_RESULT_OK);
-        publish_mqtt_stage(request,
-                           CACHE_STAGE_COMPLETED,
-                           DOOR_RESULT_OK);
-        mqtt_comm_publish_status_now();
+        publish_tcp_stage(request,
+                          CACHE_STAGE_ACCEPTED,
+                          DOOR_RESULT_OK);
+        publish_tcp_stage(request,
+                          CACHE_STAGE_COMPLETED,
+                          DOOR_RESULT_OK);
+        tcp_comm_publish_status_now();
         break;
     }
 
     case DOOR_COMMAND_QUERY_STATUS:
-        publish_mqtt_stage(request,
-                           CACHE_STAGE_ACCEPTED,
-                           DOOR_RESULT_OK);
-        mqtt_comm_publish_status_now();
-        publish_mqtt_stage(request,
-                           CACHE_STAGE_COMPLETED,
-                           DOOR_RESULT_OK);
+        publish_tcp_stage(request,
+                          CACHE_STAGE_ACCEPTED,
+                          DOOR_RESULT_OK);
+        tcp_comm_publish_status_now();
+        publish_tcp_stage(request,
+                          CACHE_STAGE_COMPLETED,
+                          DOOR_RESULT_OK);
         break;
 
     default:
-        publish_mqtt_stage(request,
-                           CACHE_STAGE_REJECTED,
-                           DOOR_RESULT_INVALID_COMMAND);
+        publish_tcp_stage(request,
+                          CACHE_STAGE_REJECTED,
+                          DOOR_RESULT_INVALID_COMMAND);
         break;
     }
 }
@@ -289,22 +436,54 @@ static bool validate_cmd_id(const char *cmd_id)
     }
 
     size_t length = strlen(cmd_id);
-    return length > 0 && length <= DOOR_CMD_ID_MAX_LEN;
+    if (length == 0 || length > DOOR_CMD_ID_MAX_LEN) {
+        return false;
+    }
+
+    for (const unsigned char *p = (const unsigned char *)cmd_id;
+         *p != '\0';
+         ++p) {
+        bool allowed = (*p >= 'a' && *p <= 'z') ||
+                       (*p >= 'A' && *p <= 'Z') ||
+                       (*p >= '0' && *p <= '9') ||
+                       *p == '-' || *p == '_' || *p == '.';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
 }
 
-void command_router_handle_mqtt(const char *payload,
-                                size_t payload_length,
-                                bool retained,
-                                int qos)
+void command_router_handle_tcp(const char *payload,
+                               size_t payload_length)
 {
-    cJSON *root =
-        cJSON_ParseWithLength(payload, payload_length);
-    if (root == NULL || !cJSON_IsObject(root)) {
-        ESP_LOGW(TAG, "MQTT command rejected: invalid JSON");
-        mqtt_comm_publish_reply("",
-                                "rejected",
-                                door_result_code_name(
-                                    DOOR_RESULT_INVALID_JSON));
+    TickType_t received_tick = xTaskGetTickCount();
+    if (payload == NULL || payload_length == 0) {
+        tcp_comm_publish_reply("",
+                               "rejected",
+                               door_result_code_name(
+                                   DOOR_RESULT_INVALID_JSON));
+        return;
+    }
+
+    const char *parse_end = NULL;
+    cJSON *root = cJSON_ParseWithLengthOpts(payload,
+                                            payload_length,
+                                            &parse_end,
+                                            false);
+    while (parse_end != NULL &&
+           parse_end < payload + payload_length &&
+           isspace((unsigned char)*parse_end)) {
+        parse_end++;
+    }
+    bool complete_json =
+        parse_end == payload + payload_length;
+    if (root == NULL || !cJSON_IsObject(root) || !complete_json) {
+        ESP_LOGW(TAG, "TCP command rejected: invalid JSON");
+        tcp_comm_publish_reply("",
+                               "rejected",
+                               door_result_code_name(
+                                   DOOR_RESULT_INVALID_JSON));
         cJSON_Delete(root);
         return;
     }
@@ -313,6 +492,10 @@ void command_router_handle_mqtt(const char *payload,
         cJSON_GetObjectItemCaseSensitive(root, "cmd_id");
     cJSON *command_item =
         cJSON_GetObjectItemCaseSensitive(root, "command");
+    cJSON *type_item =
+        cJSON_GetObjectItemCaseSensitive(root, "type");
+    cJSON *protocol_item =
+        cJSON_GetObjectItemCaseSensitive(root, "protocol_version");
     const char *cmd_id =
         cJSON_IsString(cmd_id_item)
             ? cJSON_GetStringValue(cmd_id_item)
@@ -323,42 +506,37 @@ void command_router_handle_mqtt(const char *payload,
             : NULL;
 
     if (!validate_cmd_id(cmd_id)) {
-        ESP_LOGW(TAG, "MQTT command rejected: invalid cmd_id");
-        mqtt_comm_publish_reply("",
-                                "rejected",
-                                door_result_code_name(
-                                    DOOR_RESULT_INVALID_CMD_ID));
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (retained) {
-        cache_set(cmd_id,
-                  CACHE_STAGE_REJECTED,
-                  DOOR_RESULT_RETAIN_NOT_ALLOWED);
-        mqtt_comm_publish_reply(
-            cmd_id,
-            "rejected",
-            door_result_code_name(
-                DOOR_RESULT_RETAIN_NOT_ALLOWED));
-        cJSON_Delete(root);
-        return;
-    }
-
-    if (qos != 1) {
-        cache_set(cmd_id,
-                  CACHE_STAGE_REJECTED,
-                  DOOR_RESULT_QOS_1_REQUIRED);
-        mqtt_comm_publish_reply(
-            cmd_id,
-            "rejected",
-            door_result_code_name(
-                DOOR_RESULT_QOS_1_REQUIRED));
+        ESP_LOGW(TAG, "TCP command rejected: invalid cmd_id");
+        tcp_comm_publish_reply("",
+                               "rejected",
+                               door_result_code_name(
+                                   DOOR_RESULT_INVALID_CMD_ID));
         cJSON_Delete(root);
         return;
     }
 
     if (republish_duplicate_if_found(cmd_id)) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    bool type_valid =
+        type_item == NULL ||
+        (cJSON_IsString(type_item) &&
+         strcmp(cJSON_GetStringValue(type_item), "command") == 0);
+    bool protocol_valid =
+        protocol_item == NULL ||
+        (cJSON_IsNumber(protocol_item) &&
+         protocol_item->valuedouble == 1.0);
+    if (!type_valid || !protocol_valid) {
+        cache_set(cmd_id,
+                  CACHE_STAGE_REJECTED,
+                  DOOR_RESULT_INVALID_JSON);
+        tcp_comm_publish_reply(
+            cmd_id,
+            "rejected",
+            door_result_code_name(
+                DOOR_RESULT_INVALID_JSON));
         cJSON_Delete(root);
         return;
     }
@@ -369,7 +547,7 @@ void command_router_handle_mqtt(const char *payload,
         cache_set(cmd_id,
                   CACHE_STAGE_REJECTED,
                   DOOR_RESULT_INVALID_COMMAND);
-        mqtt_comm_publish_reply(
+        tcp_comm_publish_reply(
             cmd_id,
             "rejected",
             door_result_code_name(
@@ -380,7 +558,7 @@ void command_router_handle_mqtt(const char *payload,
 
     door_command_request_t request = {
         .type = command,
-        .source = DOOR_COMMAND_SOURCE_MQTT,
+        .source = DOOR_COMMAND_SOURCE_TCP,
     };
     snprintf(request.cmd_id,
              sizeof(request.cmd_id),
@@ -388,10 +566,19 @@ void command_router_handle_mqtt(const char *payload,
              cmd_id);
 
     ESP_LOGI(TAG,
-             "MQTT command: cmd_id=%s, command=%s",
+             "TCP command: cmd_id=%s, command=%s",
              request.cmd_id,
              door_command_name(request.type));
-    process_mqtt_request(&request);
+    process_tcp_request(&request);
+
+    uint32_t reply_latency_ms = (uint32_t)pdTICKS_TO_MS(
+        xTaskGetTickCount() - received_tick);
+    if (reply_latency_ms > COMMAND_REPLY_DEADLINE_MS) {
+        ESP_LOGE(TAG,
+                 "command reply deadline missed: cmd_id=%s, latency=%lu ms",
+                 request.cmd_id,
+                 (unsigned long)reply_latency_ms);
+    }
     cJSON_Delete(root);
 }
 
@@ -400,23 +587,15 @@ static door_command_type_t serial_command_from_line(
 {
     if (strcmp(line, "lopen") == 0 ||
         strcmp(line, "lo") == 0 ||
+        strcmp(line, "open") == 0 ||
         strcmp(line, "open_left") == 0) {
-        return DOOR_COMMAND_OPEN_LEFT;
+        return DOOR_COMMAND_OPEN;
     }
     if (strcmp(line, "lclose") == 0 ||
         strcmp(line, "lc") == 0 ||
+        strcmp(line, "close") == 0 ||
         strcmp(line, "close_left") == 0) {
-        return DOOR_COMMAND_CLOSE_LEFT;
-    }
-    if (strcmp(line, "ropen") == 0 ||
-        strcmp(line, "ro") == 0 ||
-        strcmp(line, "open_right") == 0) {
-        return DOOR_COMMAND_OPEN_RIGHT;
-    }
-    if (strcmp(line, "rclose") == 0 ||
-        strcmp(line, "rc") == 0 ||
-        strcmp(line, "close_right") == 0) {
-        return DOOR_COMMAND_CLOSE_RIGHT;
+        return DOOR_COMMAND_CLOSE;
     }
     if (strcmp(line, "stop") == 0 ||
         strcmp(line, "s") == 0) {
@@ -441,12 +620,10 @@ bool command_router_handle_serial(const char *line)
         return false;
     }
 
-    if (strcmp(line, "open") == 0 ||
-        strcmp(line, "close") == 0 ||
-        strcmp(line, "open_all") == 0 ||
+    if (strcmp(line, "open_all") == 0 ||
         strcmp(line, "close_all") == 0) {
         ESP_LOGW(TAG,
-                 "dual-door command disabled: formal safety logic allows only one motor at a time");
+                 "dual-door command disabled: single-door mode is active");
         return true;
     }
 
@@ -489,12 +666,12 @@ bool command_router_handle_serial(const char *line)
         ESP_LOGI(TAG,
                  "serial reset_fault: %s",
                  door_result_code_name(result));
-        mqtt_comm_publish_status_now();
+        tcp_comm_publish_status_now();
         break;
     }
     case DOOR_COMMAND_QUERY_STATUS:
         log_current_status();
-        mqtt_comm_publish_status_now();
+        tcp_comm_publish_status_now();
         break;
     default:
         return false;
@@ -507,6 +684,10 @@ void command_router_init(void)
 {
     s_cache_mutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(s_cache_mutex == NULL ? ESP_ERR_NO_MEM : ESP_OK);
+
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+    load_command_history();
+    xSemaphoreGive(s_cache_mutex);
 
     door_controller_init(controller_complete_callback);
     ESP_LOGI(TAG, "command router ready; duplicate cache size=%d",

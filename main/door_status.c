@@ -110,6 +110,8 @@ const char *door_fault_name(door_fault_t fault)
         return "ANTI_PINCH";
     case DOOR_FAULT_ESTOP_ACTIVE:
         return "ESTOP_ACTIVE";
+    case DOOR_FAULT_SAFETY_UNAVAILABLE:
+        return "SAFETY_UNAVAILABLE";
     case DOOR_FAULT_NONE:
     default:
         return "NONE";

@@ -18,7 +18,7 @@ void door_controller_init(door_controller_complete_cb_t complete_callback);
 door_result_code_t door_controller_submit(
     const door_command_request_t *request);
 
-/* 立即停止两路输出；可以从 MQTT 回调或串口任务调用。 */
+/* 立即停止两路输出；可以从 TCP 回调或串口任务调用。 */
 void door_controller_stop_now(void);
 
 /* 仅在物理故障条件消失且电机空闲时清除锁存故障。 */

@@ -1,6 +1,7 @@
 #include "wifi_sta.h"
 
 #include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "app_config.h"
@@ -16,13 +17,13 @@
  * Door Controller Network and Safety Configuration -> WiFi SSID / WiFi password
  *
  * 这个文件只负责联网，不直接控制电机。
- * MQTT 模块和其他网络服务可以调用 wifi_sta_is_connected() 判断网络是否可用。
+ * TCP 通信模块和其他网络服务可以调用 wifi_sta_is_connected() 判断网络是否可用。
  */
 
 static const char *TAG = "wifi_sta";
 
 /* 当前连续重连次数，只用于日志；程序不会因超过次数而停止重连。 */
-static int s_retry_num;
+static uint32_t s_retry_num;
 
 /* 防止 wifi_sta_start() 被重复调用后重复初始化 WiFi 驱动。 */
 static bool s_started;
@@ -35,7 +36,7 @@ static atomic_bool s_connected = ATOMIC_VAR_INIT(false);
  *
  * ESP-IDF 的 WiFi 状态变化不是阻塞式返回，而是通过事件通知：
  * - WIFI_EVENT_STA_START：STA 已启动，可以调用 esp_wifi_connect() 开始连接。
- * - WIFI_EVENT_STA_DISCONNECTED：连接断开，按最大重试次数自动重连。
+ * - WIFI_EVENT_STA_DISCONNECTED：连接断开，持续自动重连。
  * - IP_EVENT_STA_GOT_IP：已经从路由器拿到 IP，说明 WiFi 可以使用。
  */
 static void wifi_event_handler(void *arg,
@@ -54,19 +55,24 @@ static void wifi_event_handler(void *arg,
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         const app_config_t *config = app_config_get();
+        const wifi_event_sta_disconnected_t *event =
+            (const wifi_event_sta_disconnected_t *)event_data;
 
         atomic_store(&s_connected, false);
-        s_retry_num++;
+        if (s_retry_num < UINT32_MAX) {
+            s_retry_num++;
+        }
 
         /*
          * 正式运行时必须持续自动重连。
          * 为避免路由器长时间离线时刷满日志，只在首次和固定间隔打印警告。
          */
         if (s_retry_num == 1 ||
-            s_retry_num % (int)config->wifi_retry_log_interval == 0) {
+            s_retry_num % config->wifi_retry_log_interval == 0U) {
             ESP_LOGW(TAG,
-                     "WiFi disconnected, retry %d (automatic reconnect remains enabled)",
-                     s_retry_num);
+                     "WiFi disconnected, reason=%d, retry=%lu (automatic reconnect remains enabled)",
+                     event != NULL ? (int)event->reason : -1,
+                     (unsigned long)s_retry_num);
         }
 
         esp_err_t err = esp_wifi_connect();
@@ -77,7 +83,7 @@ static void wifi_event_handler(void *arg,
     }
 
     if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        /* 拿到 IP 后，MQTT 客户端才能连接局域网 Broker。 */
+        /* 拿到 IP 后，TCP 客户端才能连接机器人电脑。 */
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
 
         s_retry_num = 0;
@@ -124,7 +130,8 @@ void wifi_sta_start(void)
     }
 
     /* 创建默认 WiFi STA 网络接口，DHCP 客户端会通过它获取 IP。 */
-    esp_netif_create_default_wifi_sta();
+    esp_netif_t *station = esp_netif_create_default_wifi_sta();
+    ESP_ERROR_CHECK(station == NULL ? ESP_ERR_NO_MEM : ESP_OK);
 
     /* 使用 ESP-IDF 推荐的默认 WiFi 驱动配置。 */
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -144,14 +151,16 @@ void wifi_sta_start(void)
 
     /*
      * 把 menuconfig 里配置的 WiFi 名称和密码复制到 ESP-IDF 的配置结构体。
-     * strncpy 最后保留一个 '\0' 空间，避免字符串越界。
+     * 固定长度字段允许合法的 32 字节 SSID 和 64 字节十六进制 PSK。
      */
-    strncpy((char *)wifi_config.sta.ssid,
-            config->wifi_ssid,
-            sizeof(wifi_config.sta.ssid) - 1);
-    strncpy((char *)wifi_config.sta.password,
-            config->wifi_password,
-            sizeof(wifi_config.sta.password) - 1);
+    size_t ssid_length = strnlen(config->wifi_ssid,
+                                 sizeof(config->wifi_ssid));
+    size_t password_length = strnlen(config->wifi_password,
+                                     sizeof(config->wifi_password));
+    memcpy(wifi_config.sta.ssid, config->wifi_ssid, ssid_length);
+    memcpy(wifi_config.sta.password,
+           config->wifi_password,
+           password_length);
 
     /*
      * password 为空时允许连接开放网络；普通家用路由器一般使用 WPA/WPA2/WPA3。
@@ -167,6 +176,7 @@ void wifi_sta_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     s_started = true;
     ESP_LOGI(TAG, "WiFi config loaded, SSID: %s", config->wifi_ssid);
@@ -174,6 +184,6 @@ void wifi_sta_start(void)
 
 bool wifi_sta_is_connected(void)
 {
-    /* 只反映是否已经拿到 IP，不代表 MQTT Broker 一定已经连接。 */
+    /* 只反映是否已经拿到 IP，不代表机器人 TCP 服务一定已经连接。 */
     return atomic_load(&s_connected);
 }

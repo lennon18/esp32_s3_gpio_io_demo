@@ -1,5 +1,7 @@
 #include "right_door.h"
 
+#include "app_config.h"
+
 /*
  * 右门硬件接线：
  * GPIO4 = PWM 调速
@@ -15,17 +17,7 @@
 #define RIGHT_CLOSE_LIMIT_GPIO GPIO_NUM_11
 #define RIGHT_PWM_CHANNEL LEDC_CHANNEL_1
 
-/* 右门速度和运行时间在这里改。速度范围 0~100，时间单位 ms。 */
-#define RIGHT_OPEN_SPEED_PERCENT 100
-#define RIGHT_CLOSE_SPEED_PERCENT 100
-#define RIGHT_OPEN_RUN_MS 8000
-#define RIGHT_CLOSE_RUN_MS 8000
-
-/* 如果右门实际方向反了，只交换对应动作的 A/B 电平。 */
-#define RIGHT_OPEN_A_LEVEL 1
-#define RIGHT_OPEN_B_LEVEL 0
-#define RIGHT_CLOSE_A_LEVEL 0
-#define RIGHT_CLOSE_B_LEVEL 1
+/* 方向、速度和超时由 app_config 的 menuconfig/NVS 参数提供。 */
 
 door_t g_right_door = {
     .name = "RIGHT",
@@ -37,30 +29,36 @@ door_t g_right_door = {
     .pwm_channel = RIGHT_PWM_CHANNEL,
 };
 
-static const door_action_t s_right_open_action = {
+static door_action_t s_right_open_action = {
     .name = "OPEN",
-    .speed_percent = RIGHT_OPEN_SPEED_PERCENT,
-    .a_level = RIGHT_OPEN_A_LEVEL,
-    .b_level = RIGHT_OPEN_B_LEVEL,
     .limit_gpio = RIGHT_OPEN_LIMIT_GPIO,
-    .timeout_ms = RIGHT_OPEN_RUN_MS,
 };
 
-static const door_action_t s_right_close_action = {
+static door_action_t s_right_close_action = {
     .name = "CLOSE",
-    .speed_percent = RIGHT_CLOSE_SPEED_PERCENT,
-    .a_level = RIGHT_CLOSE_A_LEVEL,
-    .b_level = RIGHT_CLOSE_B_LEVEL,
     .limit_gpio = RIGHT_CLOSE_LIMIT_GPIO,
-    .timeout_ms = RIGHT_CLOSE_RUN_MS,
 };
 
 const door_action_t *right_door_open_action(void)
 {
+    const app_config_t *config = app_config_get();
+    s_right_open_action.speed_percent =
+        (int)config->right_open_speed_percent;
+    s_right_open_action.a_level = config->right_open_uses_a ? 1 : 0;
+    s_right_open_action.b_level = config->right_open_uses_a ? 0 : 1;
+    s_right_open_action.timeout_ms =
+        (int)config->right_open_timeout_ms;
     return &s_right_open_action;
 }
 
 const door_action_t *right_door_close_action(void)
 {
+    const app_config_t *config = app_config_get();
+    s_right_close_action.speed_percent =
+        (int)config->right_close_speed_percent;
+    s_right_close_action.a_level = config->right_open_uses_a ? 0 : 1;
+    s_right_close_action.b_level = config->right_open_uses_a ? 1 : 0;
+    s_right_close_action.timeout_ms =
+        (int)config->right_close_timeout_ms;
     return &s_right_close_action;
 }

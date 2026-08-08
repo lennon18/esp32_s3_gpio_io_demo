@@ -6,11 +6,9 @@
 /* 初始化命令去重缓存，并启动门控制状态机。 */
 void command_router_init(void);
 
-/* MQTT command topic 的消息入口。 */
-void command_router_handle_mqtt(const char *payload,
-                                size_t payload_length,
-                                bool retained,
-                                int qos);
+/* TCP 长连接收到一条完整 JSON 命令后的入口。 */
+void command_router_handle_tcp(const char *payload,
+                               size_t payload_length);
 
 /*
  * 串口命令入口。

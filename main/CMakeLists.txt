@@ -5,21 +5,22 @@ idf_component_register(
         "door_command.c"
         "door_common.c"
         "door_controller.c"
+        "door_safety.c"
         "door_status.c"
         "left_door.c"
         "main.c"
-        "mqtt_comm.c"
         "oled_display.c"
-        "right_door.c"
+        "tcp_comm.c"
         "wifi_sta.c"
     INCLUDE_DIRS
         "."
     REQUIRES
         driver
+        esp_adc
         esp_event
         esp_netif
         esp_wifi
         json
-        mqtt
+        lwip
         nvs_flash
 )

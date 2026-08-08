@@ -16,13 +16,13 @@ void oled_display_show_message(const char *line1, const char *line2, const char 
 /* 运行全亮和全字库测试；只测试 OLED，不会驱动电机。 */
 void oled_display_run_self_test(void);
 
-/* 显示门正在动作，例如：左门 / 开门中。 */
+/* 显示门正在动作，例如：单门 / 开门中。 */
 void oled_display_show_door_running(const char *door, const char *action);
 
-/* 显示动作成功，例如：双门 / 开门成功 / 限位正常。 */
+/* 显示动作成功，例如：单门 / 开门成功 / 限位正常。 */
 void oled_display_show_door_ok(const char *door, const char *action);
 
-/* 显示动作失败，例如：右门 / 关门失败 / 限位故障。 */
+/* 显示动作失败，例如：单门 / 关门失败 / 限位故障。 */
 void oled_display_show_door_fault(const char *door, const char *action);
 
 /* 显示停止状态，用于 stop 指令或动作被中断。 */
