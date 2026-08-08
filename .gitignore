@@ -1,0 +1,7 @@
+build/
+build_mingw/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.log
