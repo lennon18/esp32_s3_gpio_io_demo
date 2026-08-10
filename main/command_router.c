@@ -312,8 +312,9 @@ static void log_current_status(void)
     door_status_get(&status);
 
     ESP_LOGI(TAG,
-             "status: door=%s, motor=%s, faults=0x%08lx",
+             "status: left=%s, right=%s, motor=%s, faults=0x%08lx",
              door_position_name(status.left),
+             door_position_name(status.right),
              door_motor_state_name(status.motor),
              (unsigned long)status.faults);
 }
@@ -589,13 +590,31 @@ static door_command_type_t serial_command_from_line(
         strcmp(line, "lo") == 0 ||
         strcmp(line, "open") == 0 ||
         strcmp(line, "open_left") == 0) {
-        return DOOR_COMMAND_OPEN;
+        return DOOR_COMMAND_OPEN_LEFT;
     }
     if (strcmp(line, "lclose") == 0 ||
         strcmp(line, "lc") == 0 ||
         strcmp(line, "close") == 0 ||
         strcmp(line, "close_left") == 0) {
-        return DOOR_COMMAND_CLOSE;
+        return DOOR_COMMAND_CLOSE_LEFT;
+    }
+    if (strcmp(line, "ropen") == 0 ||
+        strcmp(line, "ro") == 0 ||
+        strcmp(line, "open_right") == 0) {
+        return DOOR_COMMAND_OPEN_RIGHT;
+    }
+    if (strcmp(line, "rclose") == 0 ||
+        strcmp(line, "rc") == 0 ||
+        strcmp(line, "close_right") == 0) {
+        return DOOR_COMMAND_CLOSE_RIGHT;
+    }
+    if (strcmp(line, "open_all") == 0 ||
+        strcmp(line, "oa") == 0) {
+        return DOOR_COMMAND_OPEN_ALL;
+    }
+    if (strcmp(line, "close_all") == 0 ||
+        strcmp(line, "ca") == 0) {
+        return DOOR_COMMAND_CLOSE_ALL;
     }
     if (strcmp(line, "stop") == 0 ||
         strcmp(line, "s") == 0) {
@@ -618,13 +637,6 @@ bool command_router_handle_serial(const char *line)
 {
     if (line == NULL) {
         return false;
-    }
-
-    if (strcmp(line, "open_all") == 0 ||
-        strcmp(line, "close_all") == 0) {
-        ESP_LOGW(TAG,
-                 "dual-door command disabled: single-door mode is active");
-        return true;
     }
 
     door_command_type_t command =

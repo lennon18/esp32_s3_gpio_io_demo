@@ -18,6 +18,10 @@ static const char *NVS_NAMESPACE = "door_cfg";
 #define SAFE_PINCH_CURRENT_THRESHOLD_RAW 500U
 #define SAFE_HARD_CURRENT_THRESHOLD_RAW 1400U
 
+#ifndef CONFIG_DOOR_MOTION_FAILSAFE_TIMEOUT_MS
+#define CONFIG_DOOR_MOTION_FAILSAFE_TIMEOUT_MS 60000
+#endif
+
 static app_config_t s_config;
 static bool s_initialized;
 static bool s_configuration_valid;
@@ -246,6 +250,7 @@ static esp_err_t persist_effective_config(nvs_handle_t handle)
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "status_ms", s_config.tcp_status_interval_ms));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "reconnect_ms", s_config.tcp_reconnect_ms));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "switch_ms", s_config.direction_switch_delay_ms));
+    SAVE_CONFIG_VALUE(nvs_set_u32(handle, "failsafe_ms", s_config.motion_failsafe_timeout_ms));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "limit_level", s_config.limit_active_level));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "limit_db_ms", s_config.limit_debounce_ms));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "left_open_a", s_config.left_open_uses_a ? 1U : 0U));
@@ -302,8 +307,10 @@ void app_config_init(void)
     s_config.tcp_status_interval_ms = CONFIG_DOOR_TCP_STATUS_INTERVAL_MS;
     s_config.tcp_reconnect_ms = CONFIG_DOOR_TCP_RECONNECT_MS;
     s_config.direction_switch_delay_ms = CONFIG_DOOR_DIRECTION_SWITCH_DELAY_MS;
+    s_config.motion_failsafe_timeout_ms = CONFIG_DOOR_MOTION_FAILSAFE_TIMEOUT_MS;
     s_config.limit_active_level = CONFIG_DOOR_LIMIT_ACTIVE_LEVEL;
     s_config.limit_debounce_ms = CONFIG_DOOR_LIMIT_DEBOUNCE_MS;
+    s_config.right_door_enabled = CONFIG_DOOR_RIGHT_ENABLED != 0;
     s_config.left_open_uses_a = CONFIG_DOOR_LEFT_OPEN_USES_A != 0;
     s_config.right_open_uses_a = CONFIG_DOOR_RIGHT_OPEN_USES_A != 0;
     s_config.left_open_speed_percent = CONFIG_DOOR_LEFT_OPEN_SPEED_PERCENT;
@@ -367,6 +374,8 @@ void app_config_init(void)
                      &s_config.tcp_reconnect_ms, 1000, 60000);
         load_nvs_u32(handle, "switch_ms",
                      &s_config.direction_switch_delay_ms, 200, 5000);
+        load_nvs_u32(handle, "failsafe_ms",
+                     &s_config.motion_failsafe_timeout_ms, 0, 300000);
         load_nvs_u32(handle, "limit_level",
                      &s_config.limit_active_level, 0, 1);
         load_nvs_u32(handle, "limit_db_ms",
@@ -463,12 +472,13 @@ void app_config_init(void)
 
     s_initialized = true;
     ESP_LOGI(TAG,
-             "config ready: valid=%s, device_id=%s, WiFi SSID=%s, TCP server=%s:%lu",
+             "config ready: valid=%s, device_id=%s, WiFi SSID=%s, TCP server=%s:%lu, right_door=%s",
              s_configuration_valid ? "yes" : "no",
              s_config.device_id,
              s_config.wifi_ssid[0] != '\0' ? s_config.wifi_ssid : "<empty>",
              s_config.tcp_server_host[0] != '\0' ? s_config.tcp_server_host : "<disabled>",
-             (unsigned long)s_config.tcp_server_port);
+             (unsigned long)s_config.tcp_server_port,
+             s_config.right_door_enabled ? "enabled" : "disabled");
 }
 
 const app_config_t *app_config_get(void)

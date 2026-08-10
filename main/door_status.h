@@ -19,6 +19,8 @@ typedef enum {
     DOOR_MOTOR_LEFT_CLOSING,
     DOOR_MOTOR_RIGHT_OPENING,
     DOOR_MOTOR_RIGHT_CLOSING,
+    DOOR_MOTOR_BOTH_OPENING,
+    DOOR_MOTOR_BOTH_CLOSING,
 } door_motor_state_t;
 
 /* 可同时存在多个故障，因此使用位掩码保存。 */

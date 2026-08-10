@@ -10,11 +10,23 @@ door_command_type_t door_command_from_name(const char *name)
 
     if (strcmp(name, "open") == 0 ||
         strcmp(name, "open_left") == 0) {
-        return DOOR_COMMAND_OPEN;
+        return DOOR_COMMAND_OPEN_LEFT;
     }
     if (strcmp(name, "close") == 0 ||
         strcmp(name, "close_left") == 0) {
-        return DOOR_COMMAND_CLOSE;
+        return DOOR_COMMAND_CLOSE_LEFT;
+    }
+    if (strcmp(name, "open_right") == 0) {
+        return DOOR_COMMAND_OPEN_RIGHT;
+    }
+    if (strcmp(name, "close_right") == 0) {
+        return DOOR_COMMAND_CLOSE_RIGHT;
+    }
+    if (strcmp(name, "open_all") == 0) {
+        return DOOR_COMMAND_OPEN_ALL;
+    }
+    if (strcmp(name, "close_all") == 0) {
+        return DOOR_COMMAND_CLOSE_ALL;
     }
     if (strcmp(name, "stop") == 0) {
         return DOOR_COMMAND_STOP;
@@ -32,10 +44,18 @@ door_command_type_t door_command_from_name(const char *name)
 const char *door_command_name(door_command_type_t command)
 {
     switch (command) {
-    case DOOR_COMMAND_OPEN:
-        return "open";
-    case DOOR_COMMAND_CLOSE:
-        return "close";
+    case DOOR_COMMAND_OPEN_LEFT:
+        return "open_left";
+    case DOOR_COMMAND_CLOSE_LEFT:
+        return "close_left";
+    case DOOR_COMMAND_OPEN_RIGHT:
+        return "open_right";
+    case DOOR_COMMAND_CLOSE_RIGHT:
+        return "close_right";
+    case DOOR_COMMAND_OPEN_ALL:
+        return "open_all";
+    case DOOR_COMMAND_CLOSE_ALL:
+        return "close_all";
     case DOOR_COMMAND_STOP:
         return "stop";
     case DOOR_COMMAND_RESET_FAULT:
@@ -50,8 +70,12 @@ const char *door_command_name(door_command_type_t command)
 
 bool door_command_is_motion(door_command_type_t command)
 {
-    return command == DOOR_COMMAND_OPEN ||
-           command == DOOR_COMMAND_CLOSE;
+    return command == DOOR_COMMAND_OPEN_LEFT ||
+           command == DOOR_COMMAND_CLOSE_LEFT ||
+           command == DOOR_COMMAND_OPEN_RIGHT ||
+           command == DOOR_COMMAND_CLOSE_RIGHT ||
+           command == DOOR_COMMAND_OPEN_ALL ||
+           command == DOOR_COMMAND_CLOSE_ALL;
 }
 
 const char *door_result_code_name(door_result_code_t code)

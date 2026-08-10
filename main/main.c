@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "left_door.h"
 #include "oled_display.h"
+#include "right_door.h"
 #include "tcp_comm.h"
 #include "wifi_sta.h"
 
@@ -34,9 +35,14 @@ static const char *TAG = "door_main";
 static void print_serial_help(void)
 {
     ESP_LOGI(TAG,
-             "commands: status, netstatus, safety, open, close, stop, reset, oledtest");
-    ESP_LOGI(TAG,
-             "single-door mode: open/close control the GPIO1/2/3 motor and GPIO8/9 limits");
+             "commands: status, netstatus, safety, open_left, close_left, open_right, close_right, open_all, close_all, stop, reset, oledtest");
+    if (app_config_get()->right_door_enabled) {
+        ESP_LOGI(TAG,
+                 "dual-door mode: left=GPIO1/2/3 limits=GPIO8/9, right=GPIO4/5/6 limits=GPIO10/11");
+    } else {
+        ESP_LOGI(TAG,
+                 "left-door mode: right motor and GPIO10/11 limits are disabled");
+    }
 }
 
 static void serial_command_task(void *arg)
@@ -87,13 +93,11 @@ static void serial_command_task(void *arg)
             if (strcmp(line, "netstatus") == 0) {
                 const app_config_t *config = app_config_get();
                 ESP_LOGI(TAG,
-                         "network: wifi=%s, tcp=%s, server=%s:%lu, config_valid=%s, device_id=%s",
+                         "network: wifi=%s, tcp=%s, discovery_udp=%u, default_tcp=%u, config_valid=%s, device_id=%s",
                          wifi_sta_is_connected() ? "connected" : "disconnected",
                          tcp_comm_is_connected() ? "ready" : "not_ready",
-                         config->tcp_server_host[0] != '\0'
-                             ? config->tcp_server_host
-                             : "<disabled>",
-                         (unsigned long)config->tcp_server_port,
+                         TCP_COMM_DISCOVERY_PORT,
+                         TCP_COMM_DEFAULT_TCP_PORT,
                          app_config_is_valid() ? "yes" : "no",
                          config->device_id);
                 continue;
@@ -148,10 +152,11 @@ static void serial_command_task(void *arg)
 void app_main(void)
 {
     /* 上电第一原则：先确保当前电机输出停止，再做可能耗时的 NVS 初始化。 */
-    door_hw_init_single(&g_left_door);
+    door_hw_init_pair(&g_left_door, &g_right_door);
     door_stop(&g_left_door);
+    door_stop(&g_right_door);
     app_config_init();
-    door_safety_init(&g_left_door, NULL);
+    door_safety_init(&g_left_door, &g_right_door);
 
     oled_display_init();
     oled_display_show_message("门控系统", "准备就绪", "等待命令");

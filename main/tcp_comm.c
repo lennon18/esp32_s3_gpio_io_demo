@@ -13,9 +13,11 @@
 #include "door_status.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "lwip/inet.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 #include "lwip/tcp.h"
@@ -39,6 +41,15 @@ static const char *TAG = "tcp_comm";
 #define TCP_KEEPALIVE_IDLE_SECONDS 5
 #define TCP_KEEPALIVE_INTERVAL_SECONDS 2
 #define TCP_KEEPALIVE_COUNT 3
+#define TCP_HEARTBEAT_INTERVAL_MS 10000
+#define TCP_HEARTBEAT_ACK_TIMEOUT_MS 30000
+#define TCP_CONTROL_TYPE_HEARTBEAT "heartbeat"
+#define TCP_CONTROL_TYPE_HEARTBEAT_ACK "heartbeat_ack"
+#define ROBOT_DISCOVERY_PAYLOAD "DISCOVER_ROBOT"
+#define ROBOT_DISCOVERY_REPLY_TYPE "robot_master"
+#define ROBOT_DISCOVERY_INTERVAL_MS 2000
+#define ROBOT_DISCOVERY_REPLY_TIMEOUT_MS 1000
+#define ROBOT_DISCOVERY_PACKET_MAX 256
 
 typedef struct {
     uint32_t generation;
@@ -51,6 +62,10 @@ typedef struct {
     size_t length;
     bool discarding;
 } tcp_rx_state_t;
+
+typedef struct {
+    struct sockaddr_in address;
+} robot_tcp_endpoint_t;
 
 static tcp_command_callback_t s_command_callback;
 static QueueHandle_t s_tx_queue;
@@ -152,6 +167,9 @@ static cJSON *create_status_json(const door_status_snapshot_t *status)
     cJSON_AddStringToObject(root,
                             "right",
                             door_position_name(status->right));
+    cJSON_AddBoolToObject(root,
+                          "right_enabled",
+                          app_config_get()->right_door_enabled);
     cJSON_AddStringToObject(root,
                             "motor",
                             door_motor_state_name(status->motor));
@@ -173,6 +191,9 @@ static cJSON *create_fault_json(const door_status_snapshot_t *status)
     cJSON_AddStringToObject(root,
                             "right",
                             door_position_name(status->right));
+    cJSON_AddBoolToObject(root,
+                          "right_enabled",
+                          app_config_get()->right_door_enabled);
     add_fault_array(root, status->faults);
     return root;
 }
@@ -375,15 +396,12 @@ static bool flush_tx_queue(int socket_fd, uint32_t generation)
     return true;
 }
 
-static bool send_online_message(int socket_fd)
+static bool send_direct_json(int socket_fd, cJSON *root)
 {
-    cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
         return false;
     }
 
-    add_message_header(root, "online");
-    cJSON_AddBoolToObject(root, "online", true);
     char *payload = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (payload == NULL) {
@@ -400,6 +418,29 @@ static bool send_online_message(int socket_fd)
     }
     cJSON_free(payload);
     return sent;
+}
+
+static bool send_online_message(int socket_fd)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return false;
+    }
+
+    add_message_header(root, "online");
+    cJSON_AddBoolToObject(root, "online", true);
+    return send_direct_json(socket_fd, root);
+}
+
+static bool send_control_message(int socket_fd, const char *type)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return false;
+    }
+
+    add_message_header(root, type);
+    return send_direct_json(socket_fd, root);
 }
 
 static bool configure_connected_socket(int socket_fd)
@@ -440,94 +481,387 @@ static bool configure_connected_socket(int socket_fd)
     return true;
 }
 
-static int connect_to_server(void)
+static void endpoint_ip_to_string(const robot_tcp_endpoint_t *endpoint,
+                                  char *buffer,
+                                  size_t buffer_len)
 {
-    const app_config_t *config = app_config_get();
-    char port[6];
-    snprintf(port, sizeof(port), "%lu", (unsigned long)config->tcp_server_port);
+    const char *ip = inet_ntoa(endpoint->address.sin_addr);
+    snprintf(buffer, buffer_len, "%s", ip != NULL ? ip : "0.0.0.0");
+}
 
-    struct addrinfo hints = {
-        .ai_family = AF_INET,
-        .ai_socktype = SOCK_STREAM,
-        .ai_protocol = IPPROTO_TCP,
-    };
-    struct addrinfo *addresses = NULL;
-    int lookup_result = getaddrinfo(config->tcp_server_host,
-                                    port,
-                                    &hints,
-                                    &addresses);
-    if (lookup_result != 0 || addresses == NULL) {
-        ESP_LOGW(TAG,
-                 "TCP server address resolution failed: host=%s, error=%d",
-                 config->tcp_server_host,
-                 lookup_result);
+static bool parse_discovery_reply(const char *payload,
+                                  size_t payload_length,
+                                  const struct sockaddr_in *sender,
+                                  robot_tcp_endpoint_t *endpoint)
+{
+    char json[ROBOT_DISCOVERY_PACKET_MAX + 1];
+    if (payload_length == 0 || payload_length > ROBOT_DISCOVERY_PACKET_MAX) {
+        return false;
+    }
+    memcpy(json, payload, payload_length);
+    json[payload_length] = '\0';
+
+    cJSON *root = cJSON_Parse(json);
+    if (root == NULL) {
+        ESP_LOGW(TAG, "invalid UDP discovery reply ignored: %.*s",
+                 (int)payload_length,
+                 payload);
+        return false;
+    }
+
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    const cJSON *tcp_port =
+        cJSON_GetObjectItemCaseSensitive(root, "tcp_port");
+    if (tcp_port == NULL) {
+        tcp_port = cJSON_GetObjectItemCaseSensitive(root, "port");
+    }
+
+    bool valid = cJSON_IsString(type) &&
+                 strcmp(type->valuestring, ROBOT_DISCOVERY_REPLY_TYPE) == 0 &&
+                 cJSON_IsNumber(tcp_port) &&
+                 tcp_port->valueint > 0 &&
+                 tcp_port->valueint <= UINT16_MAX;
+    if (valid) {
+        endpoint->address = *sender;
+        endpoint->address.sin_family = AF_INET;
+        endpoint->address.sin_port = htons((uint16_t)tcp_port->valueint);
+    } else {
+        ESP_LOGW(TAG, "unexpected UDP discovery reply ignored: %s", json);
+    }
+
+    cJSON_Delete(root);
+    return valid;
+}
+
+static int create_discovery_socket(void)
+{
+    int socket_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (socket_fd < 0) {
+        ESP_LOGW(TAG, "UDP discovery socket create failed: errno=%d", errno);
         return -1;
     }
 
-    int connected_socket = -1;
-    for (const struct addrinfo *address = addresses;
-         address != NULL;
-         address = address->ai_next) {
-        int socket_fd = socket(address->ai_family,
-                               address->ai_socktype,
-                               address->ai_protocol);
-        if (socket_fd < 0) {
-            continue;
-        }
-
-        int flags = fcntl(socket_fd, F_GETFL, 0);
-        if (flags < 0 ||
-            fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-            close(socket_fd);
-            continue;
-        }
-
-        int result = connect(socket_fd,
-                             address->ai_addr,
-                             address->ai_addrlen);
-        if (result != 0 && errno != EINPROGRESS &&
-            errno != EWOULDBLOCK) {
-            close(socket_fd);
-            continue;
-        }
-
-        if (result != 0) {
-            if (wait_for_socket(socket_fd,
-                                false,
-                                TCP_CONNECT_TIMEOUT_MS) <= 0) {
-                close(socket_fd);
-                continue;
-            }
-
-            int socket_error = 0;
-            socklen_t error_length = sizeof(socket_error);
-            if (getsockopt(socket_fd,
-                           SOL_SOCKET,
-                           SO_ERROR,
-                           &socket_error,
-                           &error_length) != 0 ||
-                socket_error != 0) {
-                close(socket_fd);
-                continue;
-            }
-        }
-
-        if (!configure_connected_socket(socket_fd)) {
-            close(socket_fd);
-            continue;
-        }
-
-        connected_socket = socket_fd;
-        break;
+    int enabled = 1;
+    if (setsockopt(socket_fd,
+                   SOL_SOCKET,
+                   SO_BROADCAST,
+                   &enabled,
+                   sizeof(enabled)) != 0) {
+        ESP_LOGW(TAG, "UDP broadcast option failed: errno=%d", errno);
+        close(socket_fd);
+        return -1;
     }
 
-    freeaddrinfo(addresses);
-    return connected_socket;
+    int flags = fcntl(socket_fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        ESP_LOGW(TAG, "UDP discovery nonblocking setup failed: errno=%d", errno);
+        close(socket_fd);
+        return -1;
+    }
+
+    struct sockaddr_in local = {
+        .sin_family = AF_INET,
+        .sin_port = htons(0),
+        .sin_addr = {
+            .s_addr = htonl(INADDR_ANY),
+        },
+    };
+    if (bind(socket_fd, (const struct sockaddr *)&local, sizeof(local)) != 0) {
+        ESP_LOGW(TAG, "UDP discovery bind failed: errno=%d", errno);
+        close(socket_fd);
+        return -1;
+    }
+
+    return socket_fd;
+}
+
+static bool get_subnet_broadcast_address(uint32_t *address)
+{
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip_info = {0};
+    if (netif == NULL ||
+        esp_netif_get_ip_info(netif, &ip_info) != ESP_OK ||
+        ip_info.ip.addr == 0U ||
+        ip_info.netmask.addr == 0U) {
+        return false;
+    }
+
+    *address = (ip_info.ip.addr & ip_info.netmask.addr) |
+               ~ip_info.netmask.addr;
+    return true;
+}
+
+static bool get_gateway_tcp_endpoint(robot_tcp_endpoint_t *endpoint)
+{
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip_info = {0};
+    if (netif == NULL ||
+        esp_netif_get_ip_info(netif, &ip_info) != ESP_OK ||
+        ip_info.gw.addr == 0U) {
+        return false;
+    }
+
+    memset(endpoint, 0, sizeof(*endpoint));
+    endpoint->address.sin_family = AF_INET;
+    endpoint->address.sin_port = htons(TCP_COMM_DEFAULT_TCP_PORT);
+    endpoint->address.sin_addr.s_addr = ip_info.gw.addr;
+    return true;
+}
+
+static bool send_discovery_packet(int socket_fd, uint32_t address)
+{
+    struct sockaddr_in broadcast = {
+        .sin_family = AF_INET,
+        .sin_port = htons(TCP_COMM_DISCOVERY_PORT),
+        .sin_addr = {
+            .s_addr = address,
+        },
+    };
+
+    const size_t payload_length = strlen(ROBOT_DISCOVERY_PAYLOAD);
+    ssize_t sent = sendto(socket_fd,
+                          ROBOT_DISCOVERY_PAYLOAD,
+                          payload_length,
+                          0,
+                          (const struct sockaddr *)&broadcast,
+                          sizeof(broadcast));
+    if (sent != (ssize_t)payload_length) {
+        ESP_LOGW(TAG, "UDP discovery broadcast failed: errno=%d", errno);
+        return false;
+    }
+
+    char ip[16];
+    const char *address_text = inet_ntoa(broadcast.sin_addr);
+    snprintf(ip, sizeof(ip), "%s", address_text != NULL ? address_text : "0.0.0.0");
+    ESP_LOGI(TAG,
+             "UDP discovery broadcast sent: %s -> %s:%u",
+             ROBOT_DISCOVERY_PAYLOAD,
+             ip,
+             TCP_COMM_DISCOVERY_PORT);
+    return true;
+}
+
+static bool send_discovery_broadcast(int socket_fd)
+{
+    bool sent = send_discovery_packet(socket_fd, htonl(INADDR_BROADCAST));
+
+    uint32_t subnet_broadcast = 0;
+    if (get_subnet_broadcast_address(&subnet_broadcast) &&
+        subnet_broadcast != htonl(INADDR_BROADCAST)) {
+        sent = send_discovery_packet(socket_fd, subnet_broadcast) || sent;
+    }
+
+    return sent;
+}
+
+static bool wait_for_discovery_reply(int socket_fd,
+                                     robot_tcp_endpoint_t *endpoint)
+{
+    TickType_t deadline =
+        xTaskGetTickCount() +
+        pdMS_TO_TICKS(ROBOT_DISCOVERY_REPLY_TIMEOUT_MS);
+
+    while (wifi_sta_is_connected()) {
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(deadline - now) <= 0) {
+            return false;
+        }
+
+        uint32_t remaining_ms = (uint32_t)pdTICKS_TO_MS(deadline - now);
+        int read_ready = wait_for_socket(socket_fd, true, remaining_ms);
+        if (read_ready < 0) {
+            ESP_LOGW(TAG, "UDP discovery wait failed: errno=%d", errno);
+            return false;
+        }
+        if (read_ready == 0) {
+            continue;
+        }
+
+        char reply[ROBOT_DISCOVERY_PACKET_MAX];
+        struct sockaddr_in sender = {0};
+        socklen_t sender_length = sizeof(sender);
+        ssize_t received = recvfrom(socket_fd,
+                                    reply,
+                                    sizeof(reply),
+                                    0,
+                                    (struct sockaddr *)&sender,
+                                    &sender_length);
+        if (received < 0) {
+            if (errno == EINTR || errno == EAGAIN ||
+                errno == EWOULDBLOCK) {
+                continue;
+            }
+            ESP_LOGW(TAG, "UDP discovery receive failed: errno=%d", errno);
+            return false;
+        }
+
+        if (parse_discovery_reply(reply,
+                                  (size_t)received,
+                                  &sender,
+                                  endpoint)) {
+            char ip[16];
+            endpoint_ip_to_string(endpoint, ip, sizeof(ip));
+            ESP_LOGI(TAG,
+                     "robot master discovered: %s:%u",
+                     ip,
+                     ntohs(endpoint->address.sin_port));
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static void wait_before_next_discovery(uint32_t wait_ms)
+{
+    uint32_t waited_ms = 0;
+    while (waited_ms < wait_ms && wifi_sta_is_connected()) {
+        uint32_t delay_ms = wait_ms - waited_ms;
+        if (delay_ms > 100U) {
+            delay_ms = 100U;
+        }
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+        waited_ms += delay_ms;
+    }
+}
+
+static bool discover_robot_master(robot_tcp_endpoint_t *endpoint)
+{
+    int socket_fd = create_discovery_socket();
+    if (socket_fd < 0) {
+        wait_before_next_discovery(ROBOT_DISCOVERY_INTERVAL_MS);
+        return false;
+    }
+
+    while (wifi_sta_is_connected()) {
+        if (send_discovery_broadcast(socket_fd) &&
+            wait_for_discovery_reply(socket_fd, endpoint)) {
+            close(socket_fd);
+            return true;
+        }
+
+        if (get_gateway_tcp_endpoint(endpoint)) {
+            char ip[16];
+            endpoint_ip_to_string(endpoint, ip, sizeof(ip));
+            ESP_LOGW(TAG,
+                     "UDP discovery reply timeout; trying WiFi gateway fallback %s:%u",
+                     ip,
+                     ntohs(endpoint->address.sin_port));
+            close(socket_fd);
+            return true;
+        }
+
+        wait_before_next_discovery(ROBOT_DISCOVERY_INTERVAL_MS);
+    }
+
+    close(socket_fd);
+    return false;
+}
+
+static int connect_to_server(const robot_tcp_endpoint_t *endpoint)
+{
+    int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket_fd < 0) {
+        ESP_LOGW(TAG, "TCP socket create failed: errno=%d", errno);
+        return -1;
+    }
+
+    int flags = fcntl(socket_fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        ESP_LOGW(TAG, "TCP nonblocking setup failed: errno=%d", errno);
+        close(socket_fd);
+        return -1;
+    }
+
+    int result = connect(socket_fd,
+                         (const struct sockaddr *)&endpoint->address,
+                         sizeof(endpoint->address));
+    if (result != 0 && errno != EINPROGRESS && errno != EWOULDBLOCK) {
+        ESP_LOGW(TAG, "TCP connect start failed: errno=%d", errno);
+        close(socket_fd);
+        return -1;
+    }
+
+    if (result != 0) {
+        if (wait_for_socket(socket_fd, false, TCP_CONNECT_TIMEOUT_MS) <= 0) {
+            ESP_LOGW(TAG, "TCP connect timeout");
+            close(socket_fd);
+            return -1;
+        }
+
+        int socket_error = 0;
+        socklen_t error_length = sizeof(socket_error);
+        if (getsockopt(socket_fd,
+                       SOL_SOCKET,
+                       SO_ERROR,
+                       &socket_error,
+                       &error_length) != 0 ||
+            socket_error != 0) {
+            ESP_LOGW(TAG, "TCP connect failed: socket_error=%d errno=%d",
+                     socket_error,
+                     errno);
+            close(socket_fd);
+            return -1;
+        }
+    }
+
+    if (!configure_connected_socket(socket_fd)) {
+        close(socket_fd);
+        return -1;
+    }
+
+    return socket_fd;
+}
+
+typedef enum {
+    TCP_CONTROL_FRAME_NONE,
+    TCP_CONTROL_FRAME_HEARTBEAT,
+    TCP_CONTROL_FRAME_HEARTBEAT_ACK,
+} tcp_control_frame_t;
+
+static tcp_control_frame_t parse_control_frame(const char *data,
+                                               size_t length)
+{
+    const char *parse_end = NULL;
+    cJSON *root = cJSON_ParseWithLengthOpts(data,
+                                            length,
+                                            &parse_end,
+                                            false);
+    if (root == NULL || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return TCP_CONTROL_FRAME_NONE;
+    }
+
+    while (parse_end != NULL &&
+           parse_end < data + length &&
+           (*parse_end == ' ' || *parse_end == '\t' ||
+            *parse_end == '\r' || *parse_end == '\n')) {
+        parse_end++;
+    }
+    if (parse_end != data + length) {
+        cJSON_Delete(root);
+        return TCP_CONTROL_FRAME_NONE;
+    }
+
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    tcp_control_frame_t frame = TCP_CONTROL_FRAME_NONE;
+    if (cJSON_IsString(type)) {
+        const char *value = cJSON_GetStringValue(type);
+        if (strcmp(value, TCP_CONTROL_TYPE_HEARTBEAT_ACK) == 0) {
+            frame = TCP_CONTROL_FRAME_HEARTBEAT_ACK;
+        } else if (strcmp(value, TCP_CONTROL_TYPE_HEARTBEAT) == 0) {
+            frame = TCP_CONTROL_FRAME_HEARTBEAT;
+        }
+    }
+
+    cJSON_Delete(root);
+    return frame;
 }
 
 static bool handle_complete_command_line(int socket_fd,
                                          uint32_t generation,
-                                         tcp_rx_state_t *state)
+                                         tcp_rx_state_t *state,
+                                         bool *heartbeat_ack_received)
 {
     while (state->length > 0 &&
            state->data[state->length - 1U] == '\r') {
@@ -539,7 +873,20 @@ static bool handle_complete_command_line(int socket_fd,
         tcp_comm_publish_reply("", "rejected", "INVALID_FRAME");
     } else if (state->length > 0 && s_command_callback != NULL) {
         state->data[state->length] = '\0';
-        s_command_callback(state->data, state->length);
+        tcp_control_frame_t control =
+            parse_control_frame(state->data, state->length);
+        if (control == TCP_CONTROL_FRAME_HEARTBEAT_ACK) {
+            if (heartbeat_ack_received != NULL) {
+                *heartbeat_ack_received = true;
+            }
+        } else if (control == TCP_CONTROL_FRAME_HEARTBEAT) {
+            if (!send_control_message(socket_fd,
+                                      TCP_CONTROL_TYPE_HEARTBEAT_ACK)) {
+                return false;
+            }
+        } else {
+            s_command_callback(state->data, state->length);
+        }
     }
 
     state->length = 0;
@@ -551,14 +898,16 @@ static bool process_received_bytes(int socket_fd,
                                    uint32_t generation,
                                    tcp_rx_state_t *state,
                                    const char *data,
-                                   size_t length)
+                                   size_t length,
+                                   bool *heartbeat_ack_received)
 {
     for (size_t i = 0; i < length; ++i) {
         unsigned char byte = (unsigned char)data[i];
         if (byte == '\n') {
             if (!handle_complete_command_line(socket_fd,
                                               generation,
-                                              state)) {
+                                              state,
+                                              heartbeat_ack_received)) {
                 return false;
             }
             continue;
@@ -602,12 +951,20 @@ static void tcp_client_task(void *arg)
             continue;
         }
 
-        int socket_fd = connect_to_server();
+        robot_tcp_endpoint_t endpoint = {0};
+        if (!discover_robot_master(&endpoint)) {
+            wait_before_reconnect(config->tcp_reconnect_ms);
+            continue;
+        }
+
+        int socket_fd = connect_to_server(&endpoint);
         if (socket_fd < 0) {
+            char ip[16];
+            endpoint_ip_to_string(&endpoint, ip, sizeof(ip));
             ESP_LOGW(TAG,
-                     "TCP connect failed: server=%s:%lu; retrying",
-                     config->tcp_server_host,
-                     (unsigned long)config->tcp_server_port);
+                     "TCP connect failed: server=%s:%u; rediscovering",
+                     ip,
+                     ntohs(endpoint.address.sin_port));
             wait_before_reconnect(config->tcp_reconnect_ms);
             continue;
         }
@@ -629,19 +986,47 @@ static void tcp_client_task(void *arg)
         atomic_store(&s_connected, true);
         atomic_store(&s_force_status_publish, true);
         tcp_comm_publish_status_now();
+        char ip[16];
+        endpoint_ip_to_string(&endpoint, ip, sizeof(ip));
         ESP_LOGI(TAG,
                  "robot TCP channel ready: server=%s:%lu, device_id=%s",
-                 config->tcp_server_host,
-                 (unsigned long)config->tcp_server_port,
+                 ip,
+                 (unsigned long)ntohs(endpoint.address.sin_port),
                  config->device_id);
 
         tcp_rx_state_t rx_state = {0};
         bool connection_healthy = flush_tx_queue(socket_fd, generation);
+        TickType_t last_heartbeat_sent = xTaskGetTickCount();
+        TickType_t heartbeat_deadline = 0;
+        bool heartbeat_ack_pending = false;
         while (connection_healthy && wifi_sta_is_connected() &&
                !atomic_load(&s_disconnect_requested)) {
             if (!flush_tx_queue(socket_fd, generation)) {
                 connection_healthy = false;
                 break;
+            }
+
+            TickType_t now = xTaskGetTickCount();
+            if (heartbeat_ack_pending &&
+                (int32_t)(now - heartbeat_deadline) >= 0) {
+                ESP_LOGW(TAG,
+                         "TCP heartbeat ack timeout; reconnecting");
+                connection_healthy = false;
+                break;
+            }
+            if (!heartbeat_ack_pending &&
+                (now - last_heartbeat_sent) >=
+                    pdMS_TO_TICKS(TCP_HEARTBEAT_INTERVAL_MS)) {
+                if (!send_control_message(socket_fd,
+                                          TCP_CONTROL_TYPE_HEARTBEAT)) {
+                    ESP_LOGW(TAG, "TCP heartbeat send failed");
+                    connection_healthy = false;
+                    break;
+                }
+                last_heartbeat_sent = now;
+                heartbeat_deadline =
+                    now + pdMS_TO_TICKS(TCP_HEARTBEAT_ACK_TIMEOUT_MS);
+                heartbeat_ack_pending = true;
             }
 
             int read_ready = wait_for_socket(socket_fd,
@@ -676,12 +1061,17 @@ static void tcp_client_task(void *arg)
                 break;
             }
 
+            bool heartbeat_ack_received = false;
             connection_healthy = process_received_bytes(
                 socket_fd,
                 generation,
                 &rx_state,
                 received,
-                (size_t)received_length);
+                (size_t)received_length,
+                &heartbeat_ack_received);
+            if (heartbeat_ack_received) {
+                heartbeat_ack_pending = false;
+            }
         }
 
         atomic_store(&s_connected, false);
@@ -700,11 +1090,6 @@ void tcp_comm_start(tcp_command_callback_t command_callback)
     s_command_callback = command_callback;
 
     if (s_started) {
-        return;
-    }
-    if (config->tcp_server_host[0] == '\0') {
-        ESP_LOGW(TAG,
-                 "TCP server address is empty; robot command channel is disabled");
         return;
     }
 
@@ -730,8 +1115,7 @@ void tcp_comm_start(tcp_command_callback_t command_callback)
 
     s_started = true;
     ESP_LOGI(TAG,
-             "TCP client started: server=%s:%lu, device_id=%s",
-             config->tcp_server_host,
-             (unsigned long)config->tcp_server_port,
+             "TCP client started: discovery_port=%u, device_id=%s",
+             TCP_COMM_DISCOVERY_PORT,
              config->device_id);
 }

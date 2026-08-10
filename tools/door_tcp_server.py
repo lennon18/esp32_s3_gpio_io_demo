@@ -14,18 +14,28 @@ from typing import Any
 VALID_COMMANDS = {
     "open",
     "close",
+    "open_left",
+    "close_left",
+    "open_right",
+    "close_right",
+    "open_all",
+    "close_all",
     "stop",
     "reset_fault",
     "query_status",
 }
 
 ALIASES = {
-    "lo": "open",
-    "lopen": "open",
-    "open_left": "open",
-    "lc": "close",
-    "lclose": "close",
-    "close_left": "close",
+    "lo": "open_left",
+    "lopen": "open_left",
+    "lc": "close_left",
+    "lclose": "close_left",
+    "ro": "open_right",
+    "ropen": "open_right",
+    "rc": "close_right",
+    "rclose": "close_right",
+    "oa": "open_all",
+    "ca": "close_all",
     "reset": "reset_fault",
     "status": "query_status",
 }
@@ -196,7 +206,11 @@ def main() -> int:
     server = DoorTcpServer(arguments.bind, arguments.port)
     server.start()
     print(f"listening on {arguments.bind}:{arguments.port}")
-    print("commands: open, close, lo, lc, stop, reset, status, help, quit")
+    print(
+        "commands: open_left, close_left, open_right, close_right, "
+        "open_all, close_all, lo, lc, ro, rc, oa, ca, "
+        "stop, reset, status, help, quit"
+    )
 
     try:
         while True:

@@ -12,7 +12,6 @@ static const char *TAG = "door_common";
 
 static atomic_bool s_stop_requested = ATOMIC_VAR_INIT(false);
 static SemaphoreHandle_t s_motor_mutex;
-static door_t *s_active_door;
 
 int door_speed_percent_to_duty(int percent)
 {
@@ -73,25 +72,6 @@ void door_set_motor(door_t *door, int pwm_duty, int a_level, int b_level)
         b_level = 0;
     }
 
-    if (pwm_duty > 0 &&
-        s_active_door != NULL &&
-        s_active_door != door) {
-        ESP_LOGE(TAG,
-                 "motor interlock rejected %s while %s is active",
-                 door->name,
-                 s_active_door->name);
-        pwm_duty = 0;
-        a_level = 0;
-        b_level = 0;
-        door_request_stop();
-    }
-
-    if (pwm_duty > 0) {
-        s_active_door = door;
-    } else if (s_active_door == door) {
-        s_active_door = NULL;
-    }
-
     door->pwm_duty = pwm_duty;
     door->a_level = a_level;
     door->b_level = b_level;
@@ -128,9 +108,6 @@ void door_stop(door_t *door)
     ESP_ERROR_CHECK(ledc_stop(DOOR_PWM_MODE, door->pwm_channel, 0));
     ESP_ERROR_CHECK(gpio_set_level(door->a_gpio, 0));
     ESP_ERROR_CHECK(gpio_set_level(door->b_gpio, 0));
-    if (s_active_door == door) {
-        s_active_door = NULL;
-    }
     xSemaphoreGive(s_motor_mutex);
 }
 
@@ -148,14 +125,40 @@ static void configure_pwm_channel(const door_t *door)
     ESP_ERROR_CHECK(ledc_channel_config(&channel));
 }
 
-void door_hw_init_single(door_t *door)
+static void ensure_motor_mutex(void)
 {
-    s_motor_mutex = xSemaphoreCreateMutex();
-    ESP_ERROR_CHECK(s_motor_mutex == NULL ? ESP_ERR_NO_MEM : ESP_OK);
+    if (s_motor_mutex == NULL) {
+        s_motor_mutex = xSemaphoreCreateMutex();
+        ESP_ERROR_CHECK(s_motor_mutex == NULL ? ESP_ERR_NO_MEM : ESP_OK);
+    }
+}
+
+static uint64_t door_dir_pin_mask(const door_t *door)
+{
+    if (door == NULL) {
+        return 0;
+    }
+
+    return (1ULL << door->a_gpio) | (1ULL << door->b_gpio);
+}
+
+static uint64_t door_limit_pin_mask(const door_t *door)
+{
+    if (door == NULL) {
+        return 0;
+    }
+
+    return (1ULL << door->open_limit_gpio) |
+           (1ULL << door->close_limit_gpio);
+}
+
+void door_hw_init_pair(door_t *left, door_t *right)
+{
+    ensure_motor_mutex();
 
     gpio_config_t dir_gpio = {
-        .pin_bit_mask = (1ULL << door->a_gpio) |
-                        (1ULL << door->b_gpio),
+        .pin_bit_mask = door_dir_pin_mask(left) |
+                        door_dir_pin_mask(right),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -172,15 +175,25 @@ void door_hw_init_single(door_t *door)
     };
     ESP_ERROR_CHECK(ledc_timer_config(&pwm_timer));
 
-    configure_pwm_channel(door);
+    if (left != NULL) {
+        configure_pwm_channel(left);
+    }
+    if (right != NULL) {
+        configure_pwm_channel(right);
+    }
 
     gpio_config_t limit_gpio = {
-        .pin_bit_mask = (1ULL << door->open_limit_gpio) |
-                        (1ULL << door->close_limit_gpio),
+        .pin_bit_mask = door_limit_pin_mask(left) |
+                        door_limit_pin_mask(right),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&limit_gpio));
+}
+
+void door_hw_init_single(door_t *door)
+{
+    door_hw_init_pair(door, NULL);
 }

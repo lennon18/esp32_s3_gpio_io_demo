@@ -10,6 +10,7 @@ idf_component_register(
         "left_door.c"
         "main.c"
         "oled_display.c"
+        "right_door.c"
         "tcp_comm.c"
         "wifi_sta.c"
     INCLUDE_DIRS

@@ -28,7 +28,7 @@ menu "Door Controller Network and Safety Configuration"
 
     config DOOR_TCP_SERVER_PORT
         int "Robot computer TCP server port"
-        default 5000
+        default 8888
         range 1 65535
         help
             One full-duplex TCP connection carries commands, replies, status,
@@ -57,6 +57,15 @@ menu "Door Controller Network and Safety Configuration"
         help
             Motor output remains stopped for at least this time before a new action starts.
 
+    config DOOR_MOTION_FAILSAFE_TIMEOUT_MS
+        int "Motor failsafe timeout (ms)"
+        default 60000
+        range 0 300000
+        help
+            Last-resort protection if a limit switch never becomes active.
+            Normal open/close still stops by the target limit switch. Set 0
+            only during supervised bench testing.
+
     config DOOR_LIMIT_ACTIVE_LEVEL
         int "Limit switch active GPIO level"
         default 1
@@ -68,6 +77,15 @@ menu "Door Controller Network and Safety Configuration"
         int "Limit switch debounce time (ms)"
         default 50
         range 20 50
+
+    config DOOR_RIGHT_ENABLED
+        int "Right door hardware enabled (1=yes)"
+        default 0
+        range 0 1
+        help
+            Keep this at 0 until the right motor and both right limit
+            switches are installed. Commands for both doors operate the
+            left door only while the right door is disabled.
 
     config DOOR_LEFT_OPEN_USES_A
         int "Left door open direction: 1=A, 0=B"
@@ -125,7 +143,7 @@ menu "Door Controller Network and Safety Configuration"
 
     config DOOR_ESTOP_ENABLED
         int "Emergency-stop auxiliary input enabled (1=yes)"
-        default 1
+        default 0
         range 0 1
 
     config DOOR_ESTOP_GPIO
@@ -147,10 +165,12 @@ menu "Door Controller Network and Safety Configuration"
 
     config DOOR_CURRENT_PROTECTION_ENABLED
         int "ADC current protection enabled (1=yes)"
-        default 1
+        default 0
         range 0 1
         help
-            Uses one shared sensor because only one motor can run. Calibrate all thresholds on the real mechanism.
+            Uses one shared sensor for single-door motion. Dual-door motion is
+            rejected while this option is enabled because one shared sensor
+            cannot identify which motor is overloaded.
 
     config DOOR_CURRENT_SENSE_GPIO
         int "Shared current-sense ADC GPIO"

@@ -12,7 +12,7 @@ typedef void (*door_controller_complete_cb_t)(
 void door_controller_init(door_controller_complete_cb_t complete_callback);
 
 /*
- * 提交单门动作。
+ * 提交左门或右门动作。
  * 返回 OK 表示已进入执行队列；其他返回值表示命令应立即 rejected。
  */
 door_result_code_t door_controller_submit(

@@ -89,6 +89,10 @@ const char *door_motor_state_name(door_motor_state_t motor)
         return "right_opening";
     case DOOR_MOTOR_RIGHT_CLOSING:
         return "right_closing";
+    case DOOR_MOTOR_BOTH_OPENING:
+        return "both_opening";
+    case DOOR_MOTOR_BOTH_CLOSING:
+        return "both_closing";
     case DOOR_MOTOR_STOPPED:
     default:
         return "stopped";

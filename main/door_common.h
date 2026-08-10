@@ -53,6 +53,7 @@ typedef struct {
 } door_action_t;
 
 void door_hw_init_single(door_t *door);
+void door_hw_init_pair(door_t *left, door_t *right);
 
 void door_request_stop(void);
 void door_clear_stop_request(void);

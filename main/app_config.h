@@ -24,9 +24,11 @@ typedef struct {
     uint32_t tcp_reconnect_ms;
 
     uint32_t direction_switch_delay_ms;
+    uint32_t motion_failsafe_timeout_ms;
     uint32_t limit_active_level;
     uint32_t limit_debounce_ms;
 
+    bool right_door_enabled;
     bool left_open_uses_a;
     bool right_open_uses_a;
     uint32_t left_open_speed_percent;
