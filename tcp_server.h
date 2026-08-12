@@ -45,6 +45,7 @@ public:
 
     bool sendLine(std::uint64_t clientId, const std::string &line);
     bool sendLineToActiveClient(const std::string &line);
+    void disconnectClient(std::uint64_t clientId);
 
     bool hasClient() const;
     std::uint64_t activeClientId() const;
@@ -55,6 +56,7 @@ private:
         SOCKET socket = INVALID_SOCKET;
         TcpClientInfo info;
         std::string rxBuffer;
+        bool discardingFrame = false;
     };
 
     void run();

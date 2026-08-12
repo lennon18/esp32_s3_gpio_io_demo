@@ -3,6 +3,7 @@
 #include "json_protocol.h"
 
 #include <array>
+#include <cstring>
 #include <sstream>
 
 #include <ws2tcpip.h>
@@ -19,13 +20,12 @@ std::string endpointToString(const sockaddr_in &address)
     return out.str();
 }
 
-bool containsDiscoveryText(const char *data, int length)
+bool isDiscoveryRequest(const char *data, int length)
 {
-    if (data == nullptr || length <= 0) {
-        return false;
-    }
-    std::string payload(data, data + length);
-    return payload.find("DISCOVER_ROBOT") != std::string::npos;
+    static constexpr char request[] = "DISCOVER_ROBOT";
+    return data != nullptr &&
+           length == static_cast<int>(sizeof(request) - 1U) &&
+           std::memcmp(data, request, sizeof(request) - 1U) == 0;
 }
 
 }  // namespace
@@ -54,12 +54,18 @@ bool UdpServer::start(std::uint16_t listenPort, std::uint16_t tcpPort)
         return false;
     }
 
-    BOOL reuse = TRUE;
-    setsockopt(socket_,
-               SOL_SOCKET,
-               SO_REUSEADDR,
-               reinterpret_cast<const char *>(&reuse),
-               sizeof(reuse));
+    BOOL exclusive = TRUE;
+    if (setsockopt(socket_,
+                   SOL_SOCKET,
+                   SO_EXCLUSIVEADDRUSE,
+                   reinterpret_cast<const char *>(&exclusive),
+                   sizeof(exclusive)) == SOCKET_ERROR) {
+        log("UDP exclusive bind setup failed: " +
+            std::to_string(WSAGetLastError()));
+        closesocket(socket_);
+        socket_ = INVALID_SOCKET;
+        return false;
+    }
 
     sockaddr_in local = {};
     local.sin_family = AF_INET;
@@ -141,17 +147,22 @@ void UdpServer::run()
             continue;
         }
 
-        if (!containsDiscoveryText(buffer.data(), length)) {
+        if (!isDiscoveryRequest(buffer.data(), length)) {
             continue;
         }
 
         std::string endpoint = endpointToString(sender);
-        sendto(socket_,
-               reply.data(),
-               static_cast<int>(reply.size()),
-               0,
-               reinterpret_cast<sockaddr *>(&sender),
-               senderSize);
+        int sent = sendto(socket_,
+                          reply.data(),
+                          static_cast<int>(reply.size()),
+                          0,
+                          reinterpret_cast<sockaddr *>(&sender),
+                          senderSize);
+        if (sent != static_cast<int>(reply.size())) {
+            log("UDP discovery reply failed for " + endpoint +
+                ": " + std::to_string(WSAGetLastError()));
+            continue;
+        }
         log("UDP discovery from " + endpoint + ", replied " + reply);
     }
 }

@@ -9,6 +9,9 @@
 namespace robot_control {
 namespace {
 
+constexpr std::size_t kMaxFrameLength = 4096U;
+constexpr std::size_t kMaxClients = 4U;
+
 std::string endpointToString(const sockaddr_in &address)
 {
     char ip[INET_ADDRSTRLEN] = {};
@@ -110,12 +113,18 @@ bool TcpServer::start(std::uint16_t port)
         return false;
     }
 
-    BOOL reuse = TRUE;
-    setsockopt(listenSocket_,
-               SOL_SOCKET,
-               SO_REUSEADDR,
-               reinterpret_cast<const char *>(&reuse),
-               sizeof(reuse));
+    BOOL exclusive = TRUE;
+    if (setsockopt(listenSocket_,
+                   SOL_SOCKET,
+                   SO_EXCLUSIVEADDRUSE,
+                   reinterpret_cast<const char *>(&exclusive),
+                   sizeof(exclusive)) == SOCKET_ERROR) {
+        log("TCP exclusive bind setup failed: " +
+            std::to_string(WSAGetLastError()));
+        closesocket(listenSocket_);
+        listenSocket_ = INVALID_SOCKET;
+        return false;
+    }
 
     sockaddr_in local{};
     local.sin_family = AF_INET;
@@ -167,23 +176,23 @@ void TcpServer::stop()
 
 bool TcpServer::sendLine(std::uint64_t clientId, const std::string &line)
 {
-    SOCKET socketHandle = INVALID_SOCKET;
+    bool ok = false;
+    bool disconnected = false;
+    std::string endpoint;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = clients_.find(clientId);
         if (it == clients_.end()) {
             return false;
         }
-        socketHandle = it->second.socket;
+        ok = sendAll(it->second.socket, withNewline(line));
+        if (!ok) {
+            closeClientLocked(clientId, endpoint);
+            disconnected = true;
+        }
     }
 
-    bool ok = sendAll(socketHandle, withNewline(line));
-    if (!ok) {
-        std::string endpoint;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            closeClientLocked(clientId, endpoint);
-        }
+    if (disconnected) {
         log("TCP send failed; disconnected client " + endpoint);
         if (clientDisconnectedCallback_) {
             clientDisconnectedCallback_(clientId, endpoint);
@@ -199,6 +208,24 @@ bool TcpServer::sendLineToActiveClient(const std::string &line)
         return false;
     }
     return sendLine(clientId, line);
+}
+
+void TcpServer::disconnectClient(std::uint64_t clientId)
+{
+    std::string endpoint;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closeClientLocked(clientId, endpoint);
+    }
+    if (endpoint.empty()) {
+        return;
+    }
+
+    log("TCP client disconnected by server: client=" +
+        std::to_string(clientId) + " endpoint=" + endpoint);
+    if (clientDisconnectedCallback_) {
+        clientDisconnectedCallback_(clientId, endpoint);
+    }
 }
 
 bool TcpServer::hasClient() const
@@ -310,6 +337,11 @@ void TcpServer::acceptClient()
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (clients_.size() >= kMaxClients) {
+            closesocket(clientSocket);
+            log("TCP connection limit reached; rejected " + endpoint);
+            return;
+        }
         clients_.emplace(id, std::move(session));
         activeClientId_ = id;
     }
@@ -364,6 +396,12 @@ void TcpServer::receiveFromClient(
     for (int i = 0; i < received; ++i) {
         char c = buffer[static_cast<std::size_t>(i)];
         if (c == '\n') {
+            if (it->second.discardingFrame) {
+                it->second.discardingFrame = false;
+                it->second.rxBuffer.clear();
+                frames.emplace_back(clientId, std::string{});
+                continue;
+            }
             while (!it->second.rxBuffer.empty() &&
                    it->second.rxBuffer.back() == '\r') {
                 it->second.rxBuffer.pop_back();
@@ -375,9 +413,14 @@ void TcpServer::receiveFromClient(
             continue;
         }
 
-        if (it->second.rxBuffer.size() > 4096U) {
+        if (it->second.discardingFrame) {
+            continue;
+        }
+
+        if (it->second.rxBuffer.size() >= kMaxFrameLength) {
             it->second.rxBuffer.clear();
-            log("TCP frame too long; buffer cleared for client " +
+            it->second.discardingFrame = true;
+            log("TCP frame too long; discarding until newline for client " +
                 std::to_string(clientId));
             continue;
         }

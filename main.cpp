@@ -1,19 +1,37 @@
 #include "robot_manager.h"
 
+#include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include <winsock2.h>
+#include <windows.h>
 
 namespace {
+
+std::atomic_bool keepRunning{true};
+
+BOOL WINAPI consoleControlHandler(DWORD signal)
+{
+    if (signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT ||
+        signal == CTRL_CLOSE_EVENT || signal == CTRL_SHUTDOWN_EVENT) {
+        keepRunning = false;
+        return TRUE;
+    }
+    return FALSE;
+}
 
 bool parsePort(const std::string &text, std::uint16_t &port)
 {
     try {
-        unsigned long value = std::stoul(text);
-        if (value == 0 || value > 65535) {
+        std::size_t parsed = 0;
+        unsigned long value = std::stoul(text, &parsed);
+        if (parsed != text.size() || value == 0 || value > 65535) {
             return false;
         }
         port = static_cast<std::uint16_t>(value);
@@ -26,7 +44,8 @@ bool parsePort(const std::string &text, std::uint16_t &port)
 void printUsage(const char *program)
 {
     std::cout << "Usage: " << program
-              << " [--udp 5000] [--tcp 8888]\n";
+              << " [--udp 5000] [--tcp 8888] [--headless]\n"
+              << "Required environment: ROBOT_CONTROL_PSK=<64 hex chars>\n";
 }
 
 enum class ParseResult {
@@ -37,7 +56,8 @@ enum class ParseResult {
 
 ParseResult parseArguments(int argc,
                            char **argv,
-                           robot_control::RobotManagerConfig &config)
+                           robot_control::RobotManagerConfig &config,
+                           bool &headless)
 {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -57,6 +77,10 @@ ParseResult parseArguments(int argc,
                 std::cerr << "Invalid TCP port\n";
                 return ParseResult::Error;
             }
+            continue;
+        }
+        if (arg == "--headless") {
+            headless = true;
             continue;
         }
 
@@ -98,30 +122,48 @@ void printLast(const robot_control::IncomingMessage &message)
     }
 
     std::cout << "Last ESP32 message:\n"
+              << "  type:   " << (message.rawType.empty() ? "-" : message.rawType) << "\n"
               << "  cmd_id: " << (message.cmdId.empty() ? "-" : message.cmdId) << "\n"
               << "  state:  " << (message.state.empty() ? "-" : message.state) << "\n"
+              << "  left:   " << (message.left.empty() ? "-" : message.left) << "\n"
+              << "  right:  " << (message.right.empty() ? "-" : message.right) << "\n"
               << "  motor:  " << (message.motor.empty() ? "-" : message.motor) << "\n"
-              << "  fault:  " << message.fault << "\n"
+              << "  right enabled: "
+              << (message.hasRightEnabled
+                      ? (message.rightEnabled ? "yes" : "no")
+                      : "-")
+              << "\n"
+              << "  fault:  " << message.faults << "\n"
               << "  raw:    " << message.rawJson << "\n";
 }
 
 bool handleConsoleCommand(robot_control::RobotManager &manager,
                           const std::string &command)
 {
-    if (command == "open_left" || command == "ol" || command == "open") {
+    if (command == "open_left" || command == "lo" || command == "ol" ||
+        command == "open") {
         manager.openLeft();
         return true;
     }
-    if (command == "close_left" || command == "cl" || command == "close") {
+    if (command == "close_left" || command == "lc" || command == "cl" ||
+        command == "close") {
         manager.closeLeft();
         return true;
     }
-    if (command == "open_right" || command == "or") {
+    if (command == "open_right" || command == "ro" || command == "or") {
         manager.openRight();
         return true;
     }
-    if (command == "close_right" || command == "cr") {
+    if (command == "close_right" || command == "rc" || command == "cr") {
         manager.closeRight();
+        return true;
+    }
+    if (command == "open_all" || command == "oa" || command == "all_open") {
+        manager.openAll();
+        return true;
+    }
+    if (command == "close_all" || command == "ca" || command == "all_close") {
+        manager.closeAll();
         return true;
     }
     if (command == "stop" || command == "s") {
@@ -132,12 +174,20 @@ bool handleConsoleCommand(robot_control::RobotManager &manager,
         manager.queryStatus();
         return true;
     }
+    if (command == "reset" || command == "reset_fault") {
+        manager.resetFaults();
+        return true;
+    }
     if (command == "clients") {
         manager.printClients();
         return true;
     }
     if (command == "last") {
         printLast(manager.lastMessage());
+        return true;
+    }
+    if (command == "pending") {
+        manager.printPending();
         return true;
     }
     if (command == "help") {
@@ -152,7 +202,12 @@ bool handleConsoleCommand(robot_control::RobotManager &manager,
 int main(int argc, char **argv)
 {
     robot_control::RobotManagerConfig config;
-    ParseResult parseResult = parseArguments(argc, argv, config);
+    const char *psk = std::getenv("ROBOT_CONTROL_PSK");
+    if (psk != nullptr) {
+        config.preSharedKeyHex = psk;
+    }
+    bool headless = false;
+    ParseResult parseResult = parseArguments(argc, argv, config, headless);
     if (parseResult == ParseResult::Help) {
         return 0;
     }
@@ -176,14 +231,23 @@ int main(int argc, char **argv)
     manager.printHelp();
     std::cout << "Waiting for ESP32 discovery and TCP connection...\n";
 
-    while (true) {
+    if (headless) {
+        SetConsoleCtrlHandler(consoleControlHandler, TRUE);
+        std::cout << "Headless mode active; use Ctrl+C to stop.\n";
+        while (keepRunning) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    }
+
+    while (!headless) {
         std::string line;
         std::cout << "Robot_Control> ";
         if (!std::getline(std::cin, line)) {
             break;
         }
 
-        std::string command = lower(trim(line));
+        std::string input = trim(line);
+        std::string command = lower(input);
         if (command.empty()) {
             continue;
         }
@@ -198,6 +262,9 @@ int main(int argc, char **argv)
     }
 
     manager.stop();
+    if (headless) {
+        SetConsoleCtrlHandler(consoleControlHandler, FALSE);
+    }
     WSACleanup();
     return 0;
 }
