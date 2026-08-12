@@ -1,0 +1,5 @@
+build*/
+sdkconfig
+sdkconfig.old
+tools/__pycache__/
+*.py[cod]

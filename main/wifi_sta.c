@@ -8,6 +8,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 
 /*
@@ -28,8 +29,60 @@ static uint32_t s_retry_num;
 /* 防止 wifi_sta_start() 被重复调用后重复初始化 WiFi 驱动。 */
 static bool s_started;
 
+static esp_timer_handle_t s_reconnect_timer;
+
 /* 当前连接状态。拿到 IP 后为 true，断开连接后为 false。 */
 static atomic_bool s_connected = ATOMIC_VAR_INIT(false);
+
+static uint32_t reconnect_delay_ms(uint32_t retry)
+{
+    if (retry <= 1U) {
+        return 1000U;
+    }
+    if (retry == 2U) {
+        return 2000U;
+    }
+    if (retry == 3U) {
+        return 5000U;
+    }
+    if (retry <= 5U) {
+        return 10000U;
+    }
+    return 30000U;
+}
+
+static void wifi_reconnect_timer_callback(void *arg)
+{
+    (void)arg;
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "scheduled esp_wifi_connect failed: %s",
+                 esp_err_to_name(err));
+        if (s_reconnect_timer != NULL &&
+            !esp_timer_is_active(s_reconnect_timer)) {
+            esp_timer_start_once(s_reconnect_timer, 5000U * 1000U);
+        }
+    }
+}
+
+static void schedule_wifi_reconnect(uint32_t delay_ms)
+{
+    if (s_reconnect_timer == NULL) {
+        return;
+    }
+    if (esp_timer_is_active(s_reconnect_timer)) {
+        esp_timer_stop(s_reconnect_timer);
+    }
+
+    esp_err_t err =
+        esp_timer_start_once(s_reconnect_timer, (uint64_t)delay_ms * 1000U);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "WiFi reconnect timer start failed: %s",
+                 esp_err_to_name(err));
+    }
+}
 
 /*
  * WiFi/IP 事件回调函数。
@@ -75,9 +128,13 @@ static void wifi_event_handler(void *arg,
                      (unsigned long)s_retry_num);
         }
 
-        esp_err_t err = esp_wifi_connect();
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(err));
+        uint32_t delay_ms = reconnect_delay_ms(s_retry_num);
+        schedule_wifi_reconnect(delay_ms);
+        if (s_retry_num == 1U ||
+            s_retry_num % config->wifi_retry_log_interval == 0U) {
+            ESP_LOGI(TAG,
+                     "next WiFi reconnect attempt in %lu ms",
+                     (unsigned long)delay_ms);
         }
         return;
     }
@@ -86,6 +143,10 @@ static void wifi_event_handler(void *arg,
         /* 拿到 IP 后，TCP 客户端才能连接机器人电脑。 */
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
 
+        if (s_reconnect_timer != NULL &&
+            esp_timer_is_active(s_reconnect_timer)) {
+            esp_timer_stop(s_reconnect_timer);
+        }
         s_retry_num = 0;
         atomic_store(&s_connected, true);
         ESP_LOGI(TAG, "WiFi connected, IP: " IPSTR, IP2STR(&event->ip_info.ip));
@@ -136,6 +197,13 @@ void wifi_sta_start(void)
     /* 使用 ESP-IDF 推荐的默认 WiFi 驱动配置。 */
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    const esp_timer_create_args_t reconnect_timer_args = {
+        .callback = wifi_reconnect_timer_callback,
+        .name = "wifi_reconnect",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&reconnect_timer_args,
+                                     &s_reconnect_timer));
 
     /* 注册 WiFi 状态事件和获取 IP 事件。 */
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,

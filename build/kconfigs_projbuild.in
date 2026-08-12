@@ -1,6 +1,0 @@
-source "C:/Espressif/v5.4.2/esp-idf/components/bootloader/Kconfig.projbuild"
-source "C:/Espressif/v5.4.2/esp-idf/components/esp_app_format/Kconfig.projbuild"
-source "C:/Espressif/v5.4.2/esp-idf/components/esp_rom/Kconfig.projbuild"
-source "C:/Espressif/v5.4.2/esp-idf/components/esptool_py/Kconfig.projbuild"
-source "C:/Espressif/v5.4.2/esp-idf/components/partition_table/Kconfig.projbuild"
-source "C:/Users/Godwin/Desktop/esp32_s3_gpio_io_demo/main/Kconfig.projbuild"

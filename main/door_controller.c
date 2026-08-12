@@ -83,6 +83,26 @@ static bool door_limits_equal(const limit_snapshot_t *a,
            a->right_close == b->right_close;
 }
 
+static bool signal_is_stable_active(bool active,
+                                    TickType_t now,
+                                    TickType_t required_ticks,
+                                    bool *was_active,
+                                    TickType_t *active_since)
+{
+    if (!active) {
+        *was_active = false;
+        return false;
+    }
+
+    if (!*was_active) {
+        *was_active = true;
+        *active_since = now;
+        return required_ticks == 0;
+    }
+
+    return (now - *active_since) >= required_ticks;
+}
+
 /* 连续稳定 50 ms 后才把限位状态用于启动判断和故障复位。 */
 static limit_snapshot_t read_limits_debounced(void)
 {
@@ -170,6 +190,15 @@ static door_position_t position_from_limits(bool open_active,
     return DOOR_POSITION_UNKNOWN;
 }
 
+static bool motion_target_is_active(const motion_context_t *context,
+                                    const limit_snapshot_t *limits)
+{
+    if (context->is_opening) {
+        return context->is_left ? limits->left_open : limits->right_open;
+    }
+    return context->is_left ? limits->left_close : limits->right_close;
+}
+
 static void status_from_limits(const limit_snapshot_t *limits,
                                uint32_t faults)
 {
@@ -183,13 +212,24 @@ static void status_from_limits(const limit_snapshot_t *limits,
                                                        limits->right_close)
                                 : DOOR_POSITION_STOPPED;
 
-    if (left == DOOR_POSITION_UNKNOWN &&
-        previous.left == DOOR_POSITION_STOPPED) {
-        left = DOOR_POSITION_STOPPED;
+    /*
+     * Endpoint switches can release again after the motor is de-energized.
+     * Keep the last confirmed endpoint until another command or limit proves
+     * a different position. Initial boot still remains UNKNOWN.
+     */
+    if (faults == DOOR_FAULT_NONE &&
+        left == DOOR_POSITION_UNKNOWN &&
+        (previous.left == DOOR_POSITION_OPEN ||
+         previous.left == DOOR_POSITION_CLOSED ||
+         previous.left == DOOR_POSITION_STOPPED)) {
+        left = previous.left;
     }
-    if (right == DOOR_POSITION_UNKNOWN &&
-        previous.right == DOOR_POSITION_STOPPED) {
-        right = DOOR_POSITION_STOPPED;
+    if (faults == DOOR_FAULT_NONE &&
+        right == DOOR_POSITION_UNKNOWN &&
+        (previous.right == DOOR_POSITION_OPEN ||
+         previous.right == DOOR_POSITION_CLOSED ||
+         previous.right == DOOR_POSITION_STOPPED)) {
+        right = previous.right;
     }
 
     if (faults != DOOR_FAULT_NONE) {
@@ -386,23 +426,33 @@ static door_result_code_t precheck_motion(
 
         status_from_limits(&limits, status.faults);
 
+        door_status_get(&status);
+
         bool left_target_active = pair_context.is_opening
                                       ? limits.left_open
                                       : limits.left_close;
         bool right_target_active = pair_context.is_opening
                                        ? limits.right_open
                                        : limits.right_close;
-        if (left_target_active && right_target_active) {
+        bool left_target_confirmed =
+            left_target_active ||
+            (pair_context.is_opening
+                 ? status.left == DOOR_POSITION_OPEN
+                 : status.left == DOOR_POSITION_CLOSED);
+        bool right_target_confirmed =
+            right_target_active ||
+            (pair_context.is_opening
+                 ? status.right == DOOR_POSITION_OPEN
+                 : status.right == DOOR_POSITION_CLOSED);
+        if (left_target_confirmed && right_target_confirmed) {
             return DOOR_RESULT_OK;
         }
 
-        door_position_t left =
-            position_from_limits(limits.left_open, limits.left_close);
-        door_position_t right =
-            position_from_limits(limits.right_open, limits.right_close);
+        door_position_t left = status.left;
+        door_position_t right = status.right;
         if (pair_context.is_opening &&
-            ((!left_target_active && left == DOOR_POSITION_UNKNOWN) ||
-             (!right_target_active && right == DOOR_POSITION_UNKNOWN))) {
+            ((!left_target_confirmed && left == DOOR_POSITION_UNKNOWN) ||
+             (!right_target_confirmed && right == DOOR_POSITION_UNKNOWN))) {
             return DOOR_RESULT_POSITION_UNKNOWN;
         }
 
@@ -465,16 +515,11 @@ static door_result_code_t precheck_motion(
 
     status_from_limits(&limits, status.faults);
 
+    door_status_get(&status);
+
     door_position_t current =
-        context.is_left
-            ? position_from_limits(limits.left_open, limits.left_close)
-            : position_from_limits(limits.right_open, limits.right_close);
-    bool target_active = context.is_opening
-                             ? (context.is_left ? limits.left_open
-                                                : limits.right_open)
-                             : (context.is_left ? limits.left_close
-                                                : limits.right_close);
-    if (target_active) {
+        context.is_left ? status.left : status.right;
+    if (motion_target_is_active(&context, &limits)) {
         return DOOR_RESULT_OK;
     }
 
@@ -748,8 +793,8 @@ static door_result_code_t perform_anti_pinch_reverse(
     const TickType_t start_tick = xTaskGetTickCount();
     const TickType_t reverse_ticks =
         pdMS_TO_TICKS(config->anti_pinch_reverse_ms);
-    const TickType_t limit_debounce_ticks =
-        pdMS_TO_TICKS(config->limit_debounce_ms);
+    const TickType_t limit_filter_ticks =
+        pdMS_TO_TICKS(DOOR_LIMIT_MOTION_FILTER_MS);
     const TickType_t estop_debounce_ticks =
         pdMS_TO_TICKS(config->estop_debounce_ms);
     const TickType_t overcurrent_duration_ticks =
@@ -791,32 +836,61 @@ static door_result_code_t perform_anti_pinch_reverse(
             estop_was_active = false;
         }
 
-        if (has_limit_conflict(&limits)) {
-            if (!conflict_was_active) {
-                conflict_was_active = true;
-                conflict_active_since = now;
-            } else if ((now - conflict_active_since) >=
-                       limit_debounce_ticks) {
-                reverse_result = DOOR_RESULT_LIMIT_CONFLICT;
-                break;
-            }
-        } else {
-            conflict_was_active = false;
-        }
-
         bool open_limit_active = reverse.is_left
                                      ? limits.left_open
                                      : limits.right_open;
-        if (open_limit_active) {
-            if (!target_was_active) {
-                target_was_active = true;
-                target_active_since = now;
-            } else if ((now - target_active_since) >=
-                       limit_debounce_ticks) {
+        bool target_ready = signal_is_stable_active(
+            open_limit_active,
+            now,
+            limit_filter_ticks,
+            &target_was_active,
+            &target_active_since);
+        bool conflict_ready = signal_is_stable_active(
+            has_limit_conflict(&limits),
+            now,
+            limit_filter_ticks,
+            &conflict_was_active,
+            &conflict_active_since);
+        if (target_ready || conflict_ready) {
+            stop_selected_motor(reverse.door);
+            limit_snapshot_t confirmed = read_limits_debounced();
+
+            if (door_stop_requested()) {
+                reverse_result = DOOR_RESULT_STOPPED;
                 break;
             }
-        } else {
+            if (confirmed.estop_active) {
+                reverse_result = DOOR_RESULT_ESTOP_ACTIVE;
+                break;
+            }
+            if (has_limit_conflict(&confirmed)) {
+                reverse_result = DOOR_RESULT_LIMIT_CONFLICT;
+                break;
+            }
+
+            bool target_confirmed = reverse.is_left
+                                        ? confirmed.left_open
+                                        : confirmed.right_open;
+            if (target_confirmed) {
+                ESP_LOGI(TAG,
+                         "anti-pinch reverse target limit GPIO%d confirmed; motor stopped",
+                         (int)reverse.action->limit_gpio);
+                break;
+            }
+
+            ESP_LOGW(TAG,
+                     "anti-pinch reverse ignored transient GPIO%d limit signal",
+                     (int)reverse.action->limit_gpio);
+            if (!wait_direction_switch_delay()) {
+                reverse_result = DOOR_RESULT_STOPPED;
+                break;
+            }
+            current_duty = 0;
+            next_ramp_ms = (int)pdTICKS_TO_MS(
+                xTaskGetTickCount() - start_tick);
             target_was_active = false;
+            conflict_was_active = false;
+            continue;
         }
 
         int current_delta = 0;
@@ -1113,8 +1187,8 @@ static door_result_code_t execute_paired_motion(
     const int ramp_step =
         door_speed_percent_to_duty(DOOR_SOFT_START_STEP_PERCENT);
     const TickType_t start_tick = xTaskGetTickCount();
-    const TickType_t debounce_ticks =
-        pdMS_TO_TICKS(config->limit_debounce_ms);
+    const TickType_t limit_filter_ticks =
+        pdMS_TO_TICKS(DOOR_LIMIT_MOTION_FILTER_MS);
     const TickType_t estop_debounce_ticks =
         pdMS_TO_TICKS(config->estop_debounce_ms);
 
@@ -1126,8 +1200,8 @@ static door_result_code_t execute_paired_motion(
     bool right_target_was_active = false;
     bool conflict_was_active = false;
     bool estop_was_active = false;
-    TickType_t left_target_since = 0;
-    TickType_t right_target_since = 0;
+    TickType_t left_target_active_since = 0;
+    TickType_t right_target_active_since = 0;
     TickType_t conflict_active_since = 0;
     TickType_t estop_active_since = 0;
 
@@ -1169,50 +1243,107 @@ static door_result_code_t execute_paired_motion(
             estop_was_active = false;
         }
 
-        if (has_limit_conflict(&limits)) {
-            if (!conflict_was_active) {
-                conflict_was_active = true;
-                conflict_active_since = now;
-            } else if ((now - conflict_active_since) >= debounce_ticks) {
+        bool left_target_active =
+            paired_target_active(&context, &limits, true);
+        bool right_target_active =
+            paired_target_active(&context, &limits, false);
+        bool left_target_ready = signal_is_stable_active(
+            left_running && left_target_active,
+            now,
+            limit_filter_ticks,
+            &left_target_was_active,
+            &left_target_active_since);
+        bool right_target_ready = signal_is_stable_active(
+            right_running && right_target_active,
+            now,
+            limit_filter_ticks,
+            &right_target_was_active,
+            &right_target_active_since);
+        bool conflict_ready = signal_is_stable_active(
+            has_limit_conflict(&limits),
+            now,
+            limit_filter_ticks,
+            &conflict_was_active,
+            &conflict_active_since);
+        bool limit_candidate =
+            left_target_ready || right_target_ready || conflict_ready;
+        if (limit_candidate) {
+            bool left_was_running = left_running;
+            bool right_was_running = right_running;
+            if (left_was_running) {
+                stop_selected_motor(context.left.door);
+            }
+            if (right_was_running) {
+                stop_selected_motor(context.right.door);
+            }
+
+            limit_snapshot_t confirmed = read_limits_debounced();
+            if (door_stop_requested()) {
+                left_running = false;
+                right_running = false;
+                result = DOOR_RESULT_STOPPED;
+                break;
+            }
+            if (confirmed.estop_active) {
+                left_running = false;
+                right_running = false;
+                result = DOOR_RESULT_ESTOP_ACTIVE;
+                break;
+            }
+            if (has_limit_conflict(&confirmed)) {
+                left_running = false;
+                right_running = false;
                 result = DOOR_RESULT_LIMIT_CONFLICT;
                 break;
             }
-        } else {
-            conflict_was_active = false;
-        }
 
-        bool left_target_active =
-            paired_target_active(&context, &limits, true);
-        if (left_running && left_target_active) {
-            if (!left_target_was_active) {
-                left_target_was_active = true;
-                left_target_since = now;
-            } else if ((now - left_target_since) >= debounce_ticks) {
-                stop_paired_motor_if_running(context.left.door,
-                                             &left_running);
-                update_paired_motion_status(&context,
-                                            left_running,
-                                            right_running);
+            bool left_confirmed =
+                left_was_running &&
+                paired_target_active(&context, &confirmed, true);
+            bool right_confirmed =
+                right_was_running &&
+                paired_target_active(&context, &confirmed, false);
+            left_running = left_was_running && !left_confirmed;
+            right_running = right_was_running && !right_confirmed;
+
+            if (left_confirmed) {
+                ESP_LOGI(TAG,
+                         "left target limit GPIO%d confirmed; motor stopped",
+                         (int)context.left.action->limit_gpio);
+            } else if (left_was_running && left_target_active) {
+                ESP_LOGW(TAG,
+                         "left transient GPIO%d limit signal ignored",
+                         (int)context.left.action->limit_gpio);
             }
-        } else {
+            if (right_confirmed) {
+                ESP_LOGI(TAG,
+                         "right target limit GPIO%d confirmed; motor stopped",
+                         (int)context.right.action->limit_gpio);
+            } else if (right_was_running && right_target_active) {
+                ESP_LOGW(TAG,
+                         "right transient GPIO%d limit signal ignored",
+                         (int)context.right.action->limit_gpio);
+            }
+
+            update_paired_motion_status(&context,
+                                        left_running,
+                                        right_running);
+            if (!left_running && !right_running) {
+                result = DOOR_RESULT_OK;
+                break;
+            }
+            if (!wait_direction_switch_delay()) {
+                result = DOOR_RESULT_STOPPED;
+                break;
+            }
+            left_duty = 0;
+            right_duty = 0;
+            next_ramp_ms = (int)pdTICKS_TO_MS(
+                xTaskGetTickCount() - start_tick);
             left_target_was_active = false;
-        }
-
-        bool right_target_active =
-            paired_target_active(&context, &limits, false);
-        if (right_running && right_target_active) {
-            if (!right_target_was_active) {
-                right_target_was_active = true;
-                right_target_since = now;
-            } else if ((now - right_target_since) >= debounce_ticks) {
-                stop_paired_motor_if_running(context.right.door,
-                                             &right_running);
-                update_paired_motion_status(&context,
-                                            left_running,
-                                            right_running);
-            }
-        } else {
             right_target_was_active = false;
+            conflict_was_active = false;
+            continue;
         }
 
         if (!left_running && !right_running) {
@@ -1288,11 +1419,7 @@ static door_result_code_t execute_motion(
         return DOOR_RESULT_LIMIT_CONFLICT;
     }
 
-    bool target_active = context.is_opening
-                             ? (context.is_left ? limits.left_open
-                                                : limits.right_open)
-                             : (context.is_left ? limits.left_close
-                                                : limits.right_close);
+    bool target_active = motion_target_is_active(&context, &limits);
 
     /* 已经到达目标位置时不启动电机，直接完成命令。 */
     if (target_active) {
@@ -1319,11 +1446,7 @@ static door_result_code_t execute_motion(
         report_prestart_failure(&context, DOOR_RESULT_LIMIT_CONFLICT);
         return DOOR_RESULT_LIMIT_CONFLICT;
     }
-    target_active = context.is_opening
-                        ? (context.is_left ? limits.left_open
-                                           : limits.right_open)
-                        : (context.is_left ? limits.left_close
-                                           : limits.right_close);
+    target_active = motion_target_is_active(&context, &limits);
     if (target_active) {
         finish_motion(&context, DOOR_RESULT_OK);
         return DOOR_RESULT_OK;
@@ -1354,20 +1477,20 @@ static door_result_code_t execute_motion(
     const int ramp_step =
         door_speed_percent_to_duty(DOOR_SOFT_START_STEP_PERCENT);
     const TickType_t start_tick = xTaskGetTickCount();
-    const TickType_t debounce_ticks =
-        pdMS_TO_TICKS(app_config_get()->limit_debounce_ms);
+    const TickType_t limit_filter_ticks =
+        pdMS_TO_TICKS(DOOR_LIMIT_MOTION_FILTER_MS);
     const TickType_t estop_debounce_ticks =
         pdMS_TO_TICKS(config->estop_debounce_ms);
     const TickType_t overcurrent_duration_ticks =
         pdMS_TO_TICKS(config->overcurrent_duration_ms);
-    TickType_t target_active_since = 0;
-    TickType_t conflict_active_since = 0;
     TickType_t estop_active_since = 0;
     TickType_t overcurrent_active_since = 0;
-    bool target_was_active = false;
-    bool conflict_was_active = false;
+    TickType_t target_active_since = 0;
+    TickType_t conflict_active_since = 0;
     bool estop_was_active = false;
     bool overcurrent_was_active = false;
+    bool target_was_active = false;
+    bool conflict_was_active = false;
 
     door_result_code_t result = DOOR_RESULT_STOPPED;
 
@@ -1407,34 +1530,59 @@ static door_result_code_t execute_motion(
             estop_was_active = false;
         }
 
-        if (has_limit_conflict(&limits)) {
-            if (!conflict_was_active) {
-                conflict_was_active = true;
-                conflict_active_since = now;
-            } else if ((now - conflict_active_since) >= debounce_ticks) {
+        target_active = motion_target_is_active(&context, &limits);
+
+        bool target_ready = signal_is_stable_active(
+            target_active,
+            now,
+            limit_filter_ticks,
+            &target_was_active,
+            &target_active_since);
+        bool conflict_ready = signal_is_stable_active(
+            has_limit_conflict(&limits),
+            now,
+            limit_filter_ticks,
+            &conflict_was_active,
+            &conflict_active_since);
+        if (target_ready || conflict_ready) {
+            stop_selected_motor(context.door);
+            limit_snapshot_t confirmed = read_limits_debounced();
+
+            if (door_stop_requested()) {
+                result = DOOR_RESULT_STOPPED;
+                break;
+            }
+            if (confirmed.estop_active) {
+                result = DOOR_RESULT_ESTOP_ACTIVE;
+                break;
+            }
+            if (has_limit_conflict(&confirmed)) {
                 result = DOOR_RESULT_LIMIT_CONFLICT;
                 break;
             }
-        } else {
-            conflict_was_active = false;
-        }
-
-        target_active = context.is_opening
-                            ? (context.is_left ? limits.left_open
-                                               : limits.right_open)
-                            : (context.is_left ? limits.left_close
-                                               : limits.right_close);
-
-        if (target_active) {
-            if (!target_was_active) {
-                target_was_active = true;
-                target_active_since = now;
-            } else if ((now - target_active_since) >= debounce_ticks) {
+            if (motion_target_is_active(&context, &confirmed)) {
+                ESP_LOGI(TAG,
+                         "%s target limit GPIO%d confirmed; motor stopped",
+                         door_command_name(request->type),
+                         (int)context.action->limit_gpio);
                 result = DOOR_RESULT_OK;
                 break;
             }
-        } else {
+
+            ESP_LOGW(TAG,
+                     "%s transient GPIO%d limit signal ignored; resuming",
+                     door_command_name(request->type),
+                     (int)context.action->limit_gpio);
+            if (!wait_direction_switch_delay()) {
+                result = DOOR_RESULT_STOPPED;
+                break;
+            }
+            current_duty = 0;
+            next_ramp_ms = (int)pdTICKS_TO_MS(
+                xTaskGetTickCount() - start_tick);
             target_was_active = false;
+            conflict_was_active = false;
+            continue;
         }
 
         int current_delta = 0;

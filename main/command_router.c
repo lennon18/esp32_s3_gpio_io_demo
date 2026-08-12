@@ -20,7 +20,7 @@
 static const char *TAG = "command_router";
 
 #define COMMAND_CACHE_SIZE 32
-#define COMMAND_HISTORY_VERSION 1
+#define COMMAND_HISTORY_VERSION 2
 #define COMMAND_REPLY_DEADLINE_MS 200
 
 static const char *COMMAND_HISTORY_NAMESPACE = "cmd_history";
@@ -36,16 +36,21 @@ typedef enum {
 typedef struct {
     bool used;
     char cmd_id[DOOR_CMD_ID_MAX_LEN + 1];
+    door_command_type_t command;
     cache_stage_t stage;
     door_result_code_t code;
 } command_cache_entry_t;
 
-typedef struct {
+typedef struct __attribute__((packed)) {
     uint8_t version;
     uint8_t stage;
     uint16_t code;
     char cmd_id[DOOR_CMD_ID_MAX_LEN + 1];
+    uint8_t command;
 } persistent_command_entry_t;
+
+_Static_assert(sizeof(persistent_command_entry_t) == 38U,
+               "persistent command entry layout changed");
 
 static SemaphoreHandle_t s_cache_mutex;
 static command_cache_entry_t s_cache[COMMAND_CACHE_SIZE];
@@ -75,6 +80,7 @@ static bool persist_cache_entry_locked(command_cache_entry_t *entry)
         .version = COMMAND_HISTORY_VERSION,
         .stage = (uint8_t)entry->stage,
         .code = (uint16_t)entry->code,
+        .command = (uint8_t)entry->command,
     };
     snprintf(stored.cmd_id, sizeof(stored.cmd_id), "%s", entry->cmd_id);
 
@@ -113,18 +119,37 @@ static void load_command_history(void)
     for (size_t i = 0; i < COMMAND_CACHE_SIZE; ++i) {
         char key[8];
         history_key(i, key, sizeof(key));
-        persistent_command_entry_t stored = {0};
-        size_t size = sizeof(stored);
-        err = nvs_get_blob(s_history_handle, key, &stored, &size);
+        size_t size = 0;
+        err = nvs_get_blob(s_history_handle, key, NULL, &size);
         if (err == ESP_ERR_NVS_NOT_FOUND) {
             continue;
         }
-        if (err != ESP_OK ||
-            size != sizeof(stored) ||
-            stored.version != COMMAND_HISTORY_VERSION ||
+        if (err != ESP_OK) {
+            s_history_ready = false;
+            ESP_LOGE(TAG,
+                     "command history slot %u cannot be read; robot TCP motion disabled",
+                     (unsigned)i);
+            return;
+        }
+
+        persistent_command_entry_t stored = {0};
+        bool migrated = false;
+        if (size == sizeof(stored)) {
+            err = nvs_get_blob(s_history_handle, key, &stored, &size);
+            if (err == ESP_OK && stored.version == 1U) {
+                stored.version = COMMAND_HISTORY_VERSION;
+                stored.command = (uint8_t)DOOR_COMMAND_INVALID;
+                migrated = true;
+            }
+        } else {
+            err = ESP_ERR_INVALID_SIZE;
+        }
+
+        if (err != ESP_OK || stored.version != COMMAND_HISTORY_VERSION ||
             stored.stage < CACHE_STAGE_ACCEPTED ||
             stored.stage > CACHE_STAGE_REJECTED ||
             stored.code > DOOR_RESULT_INTERNAL_ERROR ||
+            stored.command > DOOR_COMMAND_QUERY_STATUS ||
             stored.cmd_id[0] == '\0' ||
             stored.cmd_id[DOOR_CMD_ID_MAX_LEN] != '\0') {
             s_history_ready = false;
@@ -137,6 +162,7 @@ static void load_command_history(void)
         command_cache_entry_t *entry = &s_cache[i];
         entry->used = true;
         snprintf(entry->cmd_id, sizeof(entry->cmd_id), "%s", stored.cmd_id);
+        entry->command = (door_command_type_t)stored.command;
         entry->stage = (cache_stage_t)stored.stage;
         entry->code = (door_result_code_t)stored.code;
 
@@ -146,29 +172,14 @@ static void load_command_history(void)
             if (!persist_cache_entry_locked(entry)) {
                 return;
             }
+        } else if (migrated && !persist_cache_entry_locked(entry)) {
+            return;
         }
     }
 
     ESP_LOGI(TAG,
              "persistent command history ready; slots=%d",
              COMMAND_CACHE_SIZE);
-}
-
-static const char *cache_stage_name(cache_stage_t stage)
-{
-    switch (stage) {
-    case CACHE_STAGE_ACCEPTED:
-        return "accepted";
-    case CACHE_STAGE_COMPLETED:
-        return "completed";
-    case CACHE_STAGE_FAILED:
-        return "failed";
-    case CACHE_STAGE_REJECTED:
-        return "rejected";
-    case CACHE_STAGE_EMPTY:
-    default:
-        return "rejected";
-    }
 }
 
 /* 调用方必须持有 s_cache_mutex。 */
@@ -187,7 +198,8 @@ static command_cache_entry_t *find_cache_entry_locked(
 
 /* 调用方必须持有 s_cache_mutex。 */
 static command_cache_entry_t *allocate_cache_entry_locked(
-    const char *cmd_id)
+    const char *cmd_id,
+    door_command_type_t command)
 {
     for (size_t i = 0; i < COMMAND_CACHE_SIZE; ++i) {
         if (!s_cache[i].used) {
@@ -196,6 +208,7 @@ static command_cache_entry_t *allocate_cache_entry_locked(
                      sizeof(s_cache[i].cmd_id),
                      "%s",
                      cmd_id);
+            s_cache[i].command = command;
             return &s_cache[i];
         }
     }
@@ -218,6 +231,7 @@ static command_cache_entry_t *allocate_cache_entry_locked(
                      sizeof(s_cache[index].cmd_id),
                      "%s",
                      cmd_id);
+            s_cache[index].command = command;
             return &s_cache[index];
         }
     }
@@ -226,7 +240,8 @@ static command_cache_entry_t *allocate_cache_entry_locked(
 }
 
 static bool cache_set(const char *cmd_id,
-                      cache_stage_t stage,
+                       door_command_type_t command,
+                       cache_stage_t stage,
                       door_result_code_t code)
 {
     bool persisted = false;
@@ -235,9 +250,10 @@ static bool cache_set(const char *cmd_id,
         find_cache_entry_locked(cmd_id);
 
     if (entry == NULL) {
-        entry = allocate_cache_entry_locked(cmd_id);
+        entry = allocate_cache_entry_locked(cmd_id, command);
     }
     if (entry != NULL) {
+        entry->command = command;
         entry->stage = stage;
         entry->code = code;
         persisted = persist_cache_entry_locked(entry);
@@ -251,6 +267,7 @@ static bool republish_duplicate_if_found(const char *cmd_id)
 {
     cache_stage_t stage = CACHE_STAGE_EMPTY;
     door_result_code_t code = DOOR_RESULT_INTERNAL_ERROR;
+    door_command_type_t command = DOOR_COMMAND_INVALID;
     bool found = false;
 
     xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
@@ -259,6 +276,7 @@ static bool republish_duplicate_if_found(const char *cmd_id)
     if (entry != NULL) {
         stage = entry->stage;
         code = entry->code;
+        command = entry->command;
         found = true;
     }
     xSemaphoreGive(s_cache_mutex);
@@ -267,22 +285,115 @@ static bool republish_duplicate_if_found(const char *cmd_id)
         ESP_LOGW(TAG,
                  "duplicate cmd_id=%s; action will not execute again",
                  cmd_id);
-        tcp_comm_publish_reply(cmd_id,
-                               cache_stage_name(stage),
-                               door_result_code_name(code));
+        door_status_snapshot_t status;
+        door_status_get(&status);
+        const char *state = "fault";
+        if (code == DOOR_RESULT_STOPPED) {
+            state = "stopped";
+        } else if (code == DOOR_RESULT_OK) {
+            if (stage == CACHE_STAGE_ACCEPTED) {
+                state = command == DOOR_COMMAND_OPEN_LEFT ||
+                                command == DOOR_COMMAND_OPEN_RIGHT ||
+                                command == DOOR_COMMAND_OPEN_ALL
+                            ? "opening"
+                            : command == DOOR_COMMAND_CLOSE_LEFT ||
+                                      command == DOOR_COMMAND_CLOSE_RIGHT ||
+                                      command == DOOR_COMMAND_CLOSE_ALL
+                                  ? "closing"
+                                  : "stopped";
+            } else if (command == DOOR_COMMAND_OPEN_LEFT ||
+                       command == DOOR_COMMAND_OPEN_RIGHT ||
+                       command == DOOR_COMMAND_OPEN_ALL) {
+                state = "opened";
+            } else if (command == DOOR_COMMAND_CLOSE_LEFT ||
+                       command == DOOR_COMMAND_CLOSE_RIGHT ||
+                       command == DOOR_COMMAND_CLOSE_ALL) {
+                state = "closed";
+            } else if (status.faults != DOOR_FAULT_NONE) {
+                state = "fault";
+            } else if (status.motor != DOOR_MOTOR_STOPPED) {
+                state = strstr(door_motor_state_name(status.motor),
+                               "opening") != NULL
+                            ? "opening"
+                            : "closing";
+            } else if (status.left == DOOR_POSITION_OPEN ||
+                       status.right == DOOR_POSITION_OPEN) {
+                state = "opened";
+            } else if (status.left == DOOR_POSITION_CLOSED) {
+                state = "closed";
+            } else {
+                state = "stopped";
+            }
+        }
+        tcp_comm_publish_command_state(cmd_id, state);
     }
 
     return found;
+}
+
+static const char *command_state(door_command_type_t command,
+                                 cache_stage_t stage,
+                                 door_result_code_t code)
+{
+    if (code != DOOR_RESULT_OK) {
+        return code == DOOR_RESULT_STOPPED ? "stopped" : "fault";
+    }
+
+    bool opening = command == DOOR_COMMAND_OPEN_LEFT ||
+                   command == DOOR_COMMAND_OPEN_RIGHT ||
+                   command == DOOR_COMMAND_OPEN_ALL;
+    bool closing = command == DOOR_COMMAND_CLOSE_LEFT ||
+                   command == DOOR_COMMAND_CLOSE_RIGHT ||
+                   command == DOOR_COMMAND_CLOSE_ALL;
+    if (stage == CACHE_STAGE_ACCEPTED) {
+        if (opening) {
+            return "opening";
+        }
+        if (closing) {
+            return "closing";
+        }
+    } else {
+        if (opening) {
+            return "opened";
+        }
+        if (closing) {
+            return "closed";
+        }
+    }
+
+    if (command == DOOR_COMMAND_STOP) {
+        return "stopped";
+    }
+
+    door_status_snapshot_t status;
+    door_status_get(&status);
+    if (status.faults != DOOR_FAULT_NONE) {
+        return "fault";
+    }
+    if (status.motor != DOOR_MOTOR_STOPPED) {
+        return strstr(door_motor_state_name(status.motor), "opening") != NULL
+                   ? "opening"
+                   : "closing";
+    }
+    if (status.left == DOOR_POSITION_OPEN ||
+        status.right == DOOR_POSITION_OPEN) {
+        return "opened";
+    }
+    if (status.left == DOOR_POSITION_CLOSED) {
+        return "closed";
+    }
+    return "stopped";
 }
 
 static void publish_tcp_stage(const door_command_request_t *request,
                               cache_stage_t stage,
                               door_result_code_t code)
 {
-    cache_set(request->cmd_id, stage, code);
-    tcp_comm_publish_reply(request->cmd_id,
-                           cache_stage_name(stage),
-                           door_result_code_name(code));
+    cache_set(request->cmd_id, request->type, stage, code);
+    tcp_comm_publish_command_state(request->cmd_id,
+                                   command_state(request->type,
+                                                 stage,
+                                                 code));
 }
 
 static void controller_complete_callback(
@@ -328,12 +439,9 @@ static void process_tcp_request(
          */
         xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
         command_cache_entry_t *entry =
-            allocate_cache_entry_locked(request->cmd_id);
+            allocate_cache_entry_locked(request->cmd_id, request->type);
         if (entry == NULL) {
-            tcp_comm_publish_reply(
-                request->cmd_id,
-                "rejected",
-                door_result_code_name(DOOR_RESULT_PERSISTENCE_ERROR));
+            tcp_comm_publish_command_state(request->cmd_id, "fault");
             xSemaphoreGive(s_cache_mutex);
             return;
         }
@@ -347,10 +455,7 @@ static void process_tcp_request(
         if (!persist_cache_entry_locked(entry)) {
             entry->stage = CACHE_STAGE_REJECTED;
             entry->code = DOOR_RESULT_PERSISTENCE_ERROR;
-            tcp_comm_publish_reply(
-                request->cmd_id,
-                "rejected",
-                door_result_code_name(DOOR_RESULT_PERSISTENCE_ERROR));
+            tcp_comm_publish_command_state(request->cmd_id, "fault");
             xSemaphoreGive(s_cache_mutex);
             return;
         }
@@ -372,10 +477,13 @@ static void process_tcp_request(
          * 在释放缓存锁之前发布 accepted/rejected。控制任务的完成回调也需要
          * 获取同一把锁，因此可以保证极短动作也不会先发布 completed。
          */
-        tcp_comm_publish_reply(
+        tcp_comm_publish_command_state(
             request->cmd_id,
-            result == DOOR_RESULT_OK ? "accepted" : "rejected",
-            door_result_code_name(result));
+            command_state(request->type,
+                          result == DOOR_RESULT_OK
+                              ? CACHE_STAGE_ACCEPTED
+                              : CACHE_STAGE_REJECTED,
+                          result));
         xSemaphoreGive(s_cache_mutex);
         return;
     }
@@ -383,9 +491,6 @@ static void process_tcp_request(
     switch (request->type) {
     case DOOR_COMMAND_STOP:
         door_controller_stop_now();
-        publish_tcp_stage(request,
-                          CACHE_STAGE_ACCEPTED,
-                          DOOR_RESULT_OK);
         publish_tcp_stage(request,
                           CACHE_STAGE_COMPLETED,
                           DOOR_RESULT_OK);
@@ -403,9 +508,6 @@ static void process_tcp_request(
         }
 
         publish_tcp_stage(request,
-                          CACHE_STAGE_ACCEPTED,
-                          DOOR_RESULT_OK);
-        publish_tcp_stage(request,
                           CACHE_STAGE_COMPLETED,
                           DOOR_RESULT_OK);
         tcp_comm_publish_status_now();
@@ -413,9 +515,6 @@ static void process_tcp_request(
     }
 
     case DOOR_COMMAND_QUERY_STATUS:
-        publish_tcp_stage(request,
-                          CACHE_STAGE_ACCEPTED,
-                          DOOR_RESULT_OK);
         tcp_comm_publish_status_now();
         publish_tcp_stage(request,
                           CACHE_STAGE_COMPLETED,
@@ -460,10 +559,7 @@ void command_router_handle_tcp(const char *payload,
 {
     TickType_t received_tick = xTaskGetTickCount();
     if (payload == NULL || payload_length == 0) {
-        tcp_comm_publish_reply("",
-                               "rejected",
-                               door_result_code_name(
-                                   DOOR_RESULT_INVALID_JSON));
+        tcp_comm_publish_command_state("", "fault");
         return;
     }
 
@@ -481,10 +577,7 @@ void command_router_handle_tcp(const char *payload,
         parse_end == payload + payload_length;
     if (root == NULL || !cJSON_IsObject(root) || !complete_json) {
         ESP_LOGW(TAG, "TCP command rejected: invalid JSON");
-        tcp_comm_publish_reply("",
-                               "rejected",
-                               door_result_code_name(
-                                   DOOR_RESULT_INVALID_JSON));
+        tcp_comm_publish_command_state("", "fault");
         cJSON_Delete(root);
         return;
     }
@@ -493,10 +586,6 @@ void command_router_handle_tcp(const char *payload,
         cJSON_GetObjectItemCaseSensitive(root, "cmd_id");
     cJSON *command_item =
         cJSON_GetObjectItemCaseSensitive(root, "command");
-    cJSON *type_item =
-        cJSON_GetObjectItemCaseSensitive(root, "type");
-    cJSON *protocol_item =
-        cJSON_GetObjectItemCaseSensitive(root, "protocol_version");
     const char *cmd_id =
         cJSON_IsString(cmd_id_item)
             ? cJSON_GetStringValue(cmd_id_item)
@@ -508,10 +597,7 @@ void command_router_handle_tcp(const char *payload,
 
     if (!validate_cmd_id(cmd_id)) {
         ESP_LOGW(TAG, "TCP command rejected: invalid cmd_id");
-        tcp_comm_publish_reply("",
-                               "rejected",
-                               door_result_code_name(
-                                   DOOR_RESULT_INVALID_CMD_ID));
+        tcp_comm_publish_command_state("", "fault");
         cJSON_Delete(root);
         return;
     }
@@ -521,23 +607,12 @@ void command_router_handle_tcp(const char *payload,
         return;
     }
 
-    bool type_valid =
-        type_item == NULL ||
-        (cJSON_IsString(type_item) &&
-         strcmp(cJSON_GetStringValue(type_item), "command") == 0);
-    bool protocol_valid =
-        protocol_item == NULL ||
-        (cJSON_IsNumber(protocol_item) &&
-         protocol_item->valuedouble == 1.0);
-    if (!type_valid || !protocol_valid) {
+    if (cJSON_GetArraySize(root) != 2) {
         cache_set(cmd_id,
+                  DOOR_COMMAND_INVALID,
                   CACHE_STAGE_REJECTED,
                   DOOR_RESULT_INVALID_JSON);
-        tcp_comm_publish_reply(
-            cmd_id,
-            "rejected",
-            door_result_code_name(
-                DOOR_RESULT_INVALID_JSON));
+        tcp_comm_publish_command_state(cmd_id, "fault");
         cJSON_Delete(root);
         return;
     }
@@ -546,13 +621,10 @@ void command_router_handle_tcp(const char *payload,
         door_command_from_name(command_name);
     if (command == DOOR_COMMAND_INVALID) {
         cache_set(cmd_id,
+                  DOOR_COMMAND_INVALID,
                   CACHE_STAGE_REJECTED,
                   DOOR_RESULT_INVALID_COMMAND);
-        tcp_comm_publish_reply(
-            cmd_id,
-            "rejected",
-            door_result_code_name(
-                DOOR_RESULT_INVALID_COMMAND));
+        tcp_comm_publish_command_state(cmd_id, "fault");
         cJSON_Delete(root);
         return;
     }

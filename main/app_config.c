@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "comm_auth.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "nvs.h"
@@ -25,22 +26,6 @@ static const char *NVS_NAMESPACE = "door_cfg";
 static app_config_t s_config;
 static bool s_initialized;
 static bool s_configuration_valid;
-
-static bool device_id_is_valid(const char *device_id)
-{
-    if (device_id == NULL || device_id[0] == '\0') {
-        return false;
-    }
-
-    for (const unsigned char *p = (const unsigned char *)device_id;
-         *p != '\0';
-         ++p) {
-        if (!isalnum(*p) && *p != '_' && *p != '-' && *p != '.') {
-            return false;
-        }
-    }
-    return true;
-}
 
 static void copy_string(char *destination,
                         size_t destination_size,
@@ -72,23 +57,6 @@ static void load_nvs_string(nvs_handle_t handle,
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "NVS key %s read failed: %s", key, esp_err_to_name(err));
         s_configuration_valid = false;
-    }
-}
-
-static void load_nvs_nonempty_string(nvs_handle_t handle,
-                                     const char *key,
-                                     char *destination,
-                                     size_t destination_size)
-{
-    char loaded[APP_TCP_SERVER_HOST_MAX_LEN + 1] = {0};
-    if (destination_size > sizeof(loaded)) {
-        s_configuration_valid = false;
-        return;
-    }
-
-    load_nvs_string(handle, key, loaded, destination_size);
-    if (loaded[0] != '\0') {
-        copy_string(destination, destination_size, loaded);
     }
 }
 
@@ -152,63 +120,42 @@ static bool string_is_hex(const char *value)
     return true;
 }
 
-static bool tcp_server_host_is_valid(const char *host)
+static bool wifi_credentials_are_valid(const char *ssid,
+                                       const char *password,
+                                       bool require_ssid)
 {
-    if (host == NULL || host[0] == '\0') {
-        return true;
-    }
-
-    size_t length = strlen(host);
-    if (length > APP_TCP_SERVER_HOST_MAX_LEN ||
-        host[0] == '.' || host[length - 1] == '.') {
+    if (ssid == NULL || password == NULL) {
         return false;
     }
 
-    bool label_has_character = false;
-    bool previous_was_hyphen = false;
-    for (const unsigned char *p = (const unsigned char *)host;
-         *p != '\0';
-         ++p) {
-        if (*p == '.') {
-            if (!label_has_character || previous_was_hyphen) {
-                return false;
-            }
-            label_has_character = false;
-            previous_was_hyphen = false;
-            continue;
-        }
-        if (*p == '-') {
-            if (!label_has_character) {
-                return false;
-            }
-            previous_was_hyphen = true;
-            continue;
-        }
-        if (!isalnum(*p)) {
-            return false;
-        }
-        label_has_character = true;
-        previous_was_hyphen = false;
+    size_t ssid_length = strnlen(ssid, APP_WIFI_SSID_MAX_LEN + 1U);
+    size_t password_length =
+        strnlen(password, APP_WIFI_PASSWORD_MAX_LEN + 1U);
+    if (ssid_length > APP_WIFI_SSID_MAX_LEN ||
+        password_length > APP_WIFI_PASSWORD_MAX_LEN ||
+        (require_ssid && ssid_length == 0U)) {
+        return false;
     }
 
-    return label_has_character && !previous_was_hyphen;
+    return password_length == 0U ||
+           (password_length >= 8U && password_length <= 63U) ||
+           (password_length == 64U && string_is_hex(password));
 }
 
 static void sanitize_network_config(void)
 {
     size_t password_length = strlen(s_config.wifi_password);
-    bool password_valid =
-        password_length == 0 ||
-        (password_length >= 8 && password_length <= 63) ||
-        (password_length == 64 &&
-         string_is_hex(s_config.wifi_password));
+    bool credentials_valid = wifi_credentials_are_valid(
+        s_config.wifi_ssid,
+        s_config.wifi_password,
+        false);
 
     if (s_config.wifi_ssid[0] == '\0' && password_length != 0) {
         ESP_LOGE(TAG,
                  "WiFi password configured without an SSID; WiFi disabled");
         s_config.wifi_password[0] = '\0';
         s_configuration_valid = false;
-    } else if (!password_valid) {
+    } else if (!credentials_valid) {
         ESP_LOGE(TAG,
                  "WiFi password must be empty, 8-63 characters, or a 64-digit hexadecimal PSK; WiFi disabled");
         s_config.wifi_ssid[0] = '\0';
@@ -216,12 +163,13 @@ static void sanitize_network_config(void)
         s_configuration_valid = false;
     }
 
-    if (!tcp_server_host_is_valid(s_config.tcp_server_host)) {
+    if (s_config.comm_psk[0] != '\0' &&
+        !comm_auth_key_is_valid(s_config.comm_psk)) {
         ESP_LOGE(TAG,
-                 "invalid TCP server address; remote command channel disabled");
-        s_config.tcp_server_host[0] = '\0';
-        s_configuration_valid = false;
+                 "communication PSK must be exactly 64 hexadecimal characters; network commands disabled");
+        s_config.comm_psk[0] = '\0';
     }
+
 }
 
 static esp_err_t persist_effective_config(nvs_handle_t handle)
@@ -237,16 +185,8 @@ static esp_err_t persist_effective_config(nvs_handle_t handle)
     SAVE_CONFIG_VALUE(nvs_set_str(handle, "wifi_ssid", s_config.wifi_ssid));
     SAVE_CONFIG_VALUE(nvs_set_str(handle, "wifi_pass", s_config.wifi_password));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "wifi_retry", s_config.wifi_retry_log_interval));
-    esp_err_t tcp_host_err = s_config.tcp_server_host[0] != '\0'
-                                 ? nvs_set_str(handle,
-                                               "tcp_host",
-                                               s_config.tcp_server_host)
-                                 : nvs_erase_key(handle, "tcp_host");
-    if (tcp_host_err != ESP_OK && tcp_host_err != ESP_ERR_NVS_NOT_FOUND) {
-        return tcp_host_err;
-    }
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "tcp_port", s_config.tcp_server_port));
-    SAVE_CONFIG_VALUE(nvs_set_str(handle, "device_id", s_config.device_id));
+    SAVE_CONFIG_VALUE(nvs_set_str(handle, "comm_psk", s_config.comm_psk));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "status_ms", s_config.tcp_status_interval_ms));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "reconnect_ms", s_config.tcp_reconnect_ms));
     SAVE_CONFIG_VALUE(nvs_set_u32(handle, "switch_ms", s_config.direction_switch_delay_ms));
@@ -297,13 +237,10 @@ void app_config_init(void)
                 CONFIG_DOOR_WIFI_PASSWORD);
     s_config.wifi_retry_log_interval = CONFIG_DOOR_WIFI_MAX_RETRY;
 
-    copy_string(s_config.tcp_server_host,
-                sizeof(s_config.tcp_server_host),
-                CONFIG_DOOR_TCP_SERVER_HOST);
     s_config.tcp_server_port = CONFIG_DOOR_TCP_SERVER_PORT;
-    copy_string(s_config.device_id,
-                sizeof(s_config.device_id),
-                CONFIG_DOOR_DEVICE_ID);
+    copy_string(s_config.comm_psk,
+                sizeof(s_config.comm_psk),
+                CONFIG_DOOR_COMM_PSK);
     s_config.tcp_status_interval_ms = CONFIG_DOOR_TCP_STATUS_INTERVAL_MS;
     s_config.tcp_reconnect_ms = CONFIG_DOOR_TCP_RECONNECT_MS;
     s_config.direction_switch_delay_ms = CONFIG_DOOR_DIRECTION_SWITCH_DELAY_MS;
@@ -361,13 +298,10 @@ void app_config_init(void)
                         s_config.wifi_password, sizeof(s_config.wifi_password));
         load_nvs_u32(handle, "wifi_retry",
                      &s_config.wifi_retry_log_interval, 1, 100);
-        load_nvs_nonempty_string(handle, "tcp_host",
-                                 s_config.tcp_server_host,
-                                 sizeof(s_config.tcp_server_host));
         load_nvs_u32(handle, "tcp_port",
                      &s_config.tcp_server_port, 1, 65535);
-        load_nvs_string(handle, "device_id",
-                        s_config.device_id, sizeof(s_config.device_id));
+        load_nvs_string(handle, "comm_psk",
+                        s_config.comm_psk, sizeof(s_config.comm_psk));
         load_nvs_u32(handle, "status_ms",
                      &s_config.tcp_status_interval_ms, 1000, 60000);
         load_nvs_u32(handle, "reconnect_ms",
@@ -450,15 +384,6 @@ void app_config_init(void)
         return;
     }
 
-    if (!device_id_is_valid(s_config.device_id)) {
-        ESP_LOGW(TAG,
-                  "invalid device_id; using medicine_cabinet_01");
-        s_configuration_valid = false;
-        copy_string(s_config.device_id,
-                     sizeof(s_config.device_id),
-                     "medicine_cabinet_01");
-    }
-
     sanitize_network_config();
     sanitize_effective_config();
     err = persist_effective_config(handle);
@@ -472,11 +397,11 @@ void app_config_init(void)
 
     s_initialized = true;
     ESP_LOGI(TAG,
-             "config ready: valid=%s, device_id=%s, WiFi SSID=%s, TCP server=%s:%lu, right_door=%s",
+             "config ready: valid=%s, auth=%s, WiFi SSID=%s, TCP discovery=UDP:%u/TCP:%lu, right_door=%s",
              s_configuration_valid ? "yes" : "no",
-             s_config.device_id,
+             app_config_comm_auth_ready() ? "ready" : "not_configured",
              s_config.wifi_ssid[0] != '\0' ? s_config.wifi_ssid : "<empty>",
-             s_config.tcp_server_host[0] != '\0' ? s_config.tcp_server_host : "<disabled>",
+             5000U,
              (unsigned long)s_config.tcp_server_port,
              s_config.right_door_enabled ? "enabled" : "disabled");
 }
@@ -489,4 +414,106 @@ const app_config_t *app_config_get(void)
 bool app_config_is_valid(void)
 {
     return s_initialized && s_configuration_valid;
+}
+
+esp_err_t app_config_save_network(const char *ssid, const char *password)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!wifi_credentials_are_valid(ssid, password, true)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = nvs_set_str(handle, "wifi_ssid", ssid);
+    if (err == ESP_OK) {
+        err = nvs_set_str(handle, "wifi_pass", password);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+esp_err_t app_config_clear_network_override(void)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    esp_err_t ssid_err = nvs_erase_key(handle, "wifi_ssid");
+    esp_err_t password_err = nvs_erase_key(handle, "wifi_pass");
+    if (ssid_err != ESP_OK && ssid_err != ESP_ERR_NVS_NOT_FOUND) {
+        err = ssid_err;
+    } else if (password_err != ESP_OK &&
+               password_err != ESP_ERR_NVS_NOT_FOUND) {
+        err = password_err;
+    } else {
+        err = nvs_commit(handle);
+    }
+
+    nvs_close(handle);
+    return err;
+}
+
+esp_err_t app_config_save_comm_psk(const char *psk_hex)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!comm_auth_key_is_valid(psk_hex)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_str(handle, "comm_psk", psk_hex);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+esp_err_t app_config_clear_comm_psk(void)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_erase_key(handle, "comm_psk");
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+bool app_config_comm_auth_ready(void)
+{
+    return comm_auth_key_is_valid(s_config.comm_psk);
 }

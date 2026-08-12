@@ -3,10 +3,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "esp_err.h"
+
 #define APP_WIFI_SSID_MAX_LEN 32
 #define APP_WIFI_PASSWORD_MAX_LEN 64
-#define APP_TCP_SERVER_HOST_MAX_LEN 64
-#define APP_DEVICE_ID_MAX_LEN 32
+#define APP_COMM_PSK_HEX_LEN 64
 
 /*
  * 运行配置先使用 menuconfig 默认值，再尝试用 NVS 的 door_cfg 命名空间覆盖。
@@ -17,9 +18,8 @@ typedef struct {
     char wifi_password[APP_WIFI_PASSWORD_MAX_LEN + 1];
     uint32_t wifi_retry_log_interval;
 
-    char tcp_server_host[APP_TCP_SERVER_HOST_MAX_LEN + 1];
     uint32_t tcp_server_port;
-    char device_id[APP_DEVICE_ID_MAX_LEN + 1];
+    char comm_psk[APP_COMM_PSK_HEX_LEN + 1];
     uint32_t tcp_status_interval_ms;
     uint32_t tcp_reconnect_ms;
 
@@ -60,3 +60,14 @@ typedef struct {
 void app_config_init(void);
 const app_config_t *app_config_get(void);
 bool app_config_is_valid(void);
+
+/* Save only router credentials. Door settings and command history are untouched. */
+esp_err_t app_config_save_network(const char *ssid, const char *password);
+
+/* Remove only the runtime WiFi override so menuconfig defaults apply next boot. */
+esp_err_t app_config_clear_network_override(void);
+
+/* The key is stored only in NVS. It must be exactly 64 hexadecimal chars. */
+esp_err_t app_config_save_comm_psk(const char *psk_hex);
+esp_err_t app_config_clear_comm_psk(void);
+bool app_config_comm_auth_ready(void);

@@ -25,6 +25,7 @@
  * 未按下读 0，按下后 NC 断开，GPIO 被上拉读 1。
  */
 #define DOOR_LIMIT_POLL_MS 10
+#define DOOR_LIMIT_MOTION_FILTER_MS 20
 #define DOOR_LIMIT_WATCH_POLL_MS 20
 
 typedef struct {

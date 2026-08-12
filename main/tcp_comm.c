@@ -10,10 +10,12 @@
 
 #include "app_config.h"
 #include "cJSON.h"
+#include "comm_auth.h"
 #include "door_status.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -25,7 +27,6 @@
 
 static const char *TAG = "tcp_comm";
 
-#define TCP_PROTOCOL_VERSION 1
 #define TCP_COMMAND_MAX_PAYLOAD 256
 #define TCP_TX_FRAME_MAX_LEN 384
 #define TCP_RX_CHUNK_SIZE 256
@@ -42,12 +43,19 @@ static const char *TAG = "tcp_comm";
 #define TCP_KEEPALIVE_INTERVAL_SECONDS 2
 #define TCP_KEEPALIVE_COUNT 3
 #define TCP_HEARTBEAT_INTERVAL_MS 10000
-#define TCP_HEARTBEAT_ACK_TIMEOUT_MS 30000
+#define TCP_ALIVE_TIMEOUT_MS 30000
 #define TCP_CONTROL_TYPE_HEARTBEAT "heartbeat"
-#define TCP_CONTROL_TYPE_HEARTBEAT_ACK "heartbeat_ack"
+#define TCP_CONTROL_TYPE_ALIVE "alive"
+#define TCP_AUTH_TIMEOUT_MS 5000
+#define TCP_AUTH_TYPE_HELLO "auth_hello"
+#define TCP_AUTH_TYPE_CHALLENGE "auth_challenge"
+#define TCP_AUTH_TYPE_RESPONSE "auth_response"
+#define TCP_AUTH_TYPE_OK "auth_ok"
 #define ROBOT_DISCOVERY_PAYLOAD "DISCOVER_ROBOT"
 #define ROBOT_DISCOVERY_REPLY_TYPE "robot_master"
-#define ROBOT_DISCOVERY_INTERVAL_MS 2000
+#define ROBOT_DISCOVERY_BACKOFF_INITIAL_MS 1000
+#define ROBOT_DISCOVERY_BACKOFF_MAX_MS 10000
+#define ROBOT_DISCOVERY_JITTER_MAX_MS 250
 #define ROBOT_DISCOVERY_REPLY_TIMEOUT_MS 1000
 #define ROBOT_DISCOVERY_PACKET_MAX 256
 
@@ -73,14 +81,52 @@ static atomic_bool s_connected = ATOMIC_VAR_INIT(false);
 static atomic_bool s_force_status_publish = ATOMIC_VAR_INIT(false);
 static atomic_bool s_disconnect_requested = ATOMIC_VAR_INIT(false);
 static atomic_uint_fast32_t s_connection_generation = ATOMIC_VAR_INIT(0);
+static atomic_int s_state = ATOMIC_VAR_INIT(TCP_COMM_STATE_WAIT_WIFI);
 static bool s_started;
 
-static void add_message_header(cJSON *root, const char *type)
+static void set_state(tcp_comm_state_t state)
 {
-    const app_config_t *config = app_config_get();
-    cJSON_AddStringToObject(root, "type", type);
-    cJSON_AddNumberToObject(root, "protocol_version", TCP_PROTOCOL_VERSION);
-    cJSON_AddStringToObject(root, "device_id", config->device_id);
+    atomic_store(&s_state, (int)state);
+}
+
+tcp_comm_state_t tcp_comm_get_state(void)
+{
+    return (tcp_comm_state_t)atomic_load(&s_state);
+}
+
+const char *tcp_comm_state_name(tcp_comm_state_t state)
+{
+    switch (state) {
+    case TCP_COMM_STATE_WAIT_WIFI:
+        return "wait_wifi";
+    case TCP_COMM_STATE_AUTH_REQUIRED:
+        return "auth_required";
+    case TCP_COMM_STATE_DISCOVERING:
+        return "discovering";
+    case TCP_COMM_STATE_CONNECTING:
+        return "connecting";
+    case TCP_COMM_STATE_AUTHENTICATING:
+        return "authenticating";
+    case TCP_COMM_STATE_ONLINE:
+        return "online";
+    case TCP_COMM_STATE_RECONNECT_BACKOFF:
+        return "reconnect_backoff";
+    default:
+        return "unknown";
+    }
+}
+
+static bool add_message_type(cJSON *root, const char *type)
+{
+    return root != NULL && type != NULL &&
+           cJSON_AddStringToObject(root, "type", type) != NULL;
+}
+
+static const char *protocol_position_name(door_position_t position)
+{
+    return position == DOOR_POSITION_OPEN
+               ? "opened"
+               : door_position_name(position);
 }
 
 static void add_fault_array(cJSON *root, uint32_t faults)
@@ -160,13 +206,16 @@ static cJSON *create_status_json(const door_status_snapshot_t *status)
         return NULL;
     }
 
-    add_message_header(root, "status");
+    if (!add_message_type(root, "status")) {
+        cJSON_Delete(root);
+        return NULL;
+    }
     cJSON_AddStringToObject(root,
                             "left",
-                            door_position_name(status->left));
+                            protocol_position_name(status->left));
     cJSON_AddStringToObject(root,
                             "right",
-                            door_position_name(status->right));
+                            protocol_position_name(status->right));
     cJSON_AddBoolToObject(root,
                           "right_enabled",
                           app_config_get()->right_door_enabled);
@@ -184,13 +233,16 @@ static cJSON *create_fault_json(const door_status_snapshot_t *status)
         return NULL;
     }
 
-    add_message_header(root, "fault");
+    if (!add_message_type(root, "fault")) {
+        cJSON_Delete(root);
+        return NULL;
+    }
     cJSON_AddStringToObject(root,
                             "left",
-                            door_position_name(status->left));
+                            protocol_position_name(status->left));
     cJSON_AddStringToObject(root,
                             "right",
-                            door_position_name(status->right));
+                            protocol_position_name(status->right));
     cJSON_AddBoolToObject(root,
                           "right_enabled",
                           app_config_get()->right_door_enabled);
@@ -208,9 +260,8 @@ static bool publish_fault_snapshot(const door_status_snapshot_t *status)
     return queue_json(create_fault_json(status), false);
 }
 
-void tcp_comm_publish_reply(const char *cmd_id,
-                            const char *stage,
-                            const char *code)
+void tcp_comm_publish_command_state(const char *cmd_id,
+                                    const char *state)
 {
     cJSON *root = cJSON_CreateObject();
     if (root == NULL) {
@@ -220,12 +271,18 @@ void tcp_comm_publish_reply(const char *cmd_id,
         return;
     }
 
-    add_message_header(root, "reply");
-    cJSON_AddStringToObject(root, "cmd_id", cmd_id != NULL ? cmd_id : "");
-    cJSON_AddStringToObject(root, "stage", stage != NULL ? stage : "failed");
-    cJSON_AddStringToObject(root,
-                            "code",
-                            code != NULL ? code : "INTERNAL_ERROR");
+    if (cJSON_AddStringToObject(root,
+                                "cmd_id",
+                                cmd_id != NULL ? cmd_id : "") == NULL ||
+        cJSON_AddStringToObject(root,
+                                "state",
+                                state != NULL ? state : "fault") == NULL) {
+        cJSON_Delete(root);
+        if (atomic_load(&s_connected)) {
+            atomic_store(&s_disconnect_requested, true);
+        }
+        return;
+    }
     queue_json(root, true);
 }
 
@@ -427,7 +484,10 @@ static bool send_online_message(int socket_fd)
         return false;
     }
 
-    add_message_header(root, "online");
+    if (!add_message_type(root, "online")) {
+        cJSON_Delete(root);
+        return false;
+    }
     cJSON_AddBoolToObject(root, "online", true);
     return send_direct_json(socket_fd, root);
 }
@@ -439,8 +499,224 @@ static bool send_control_message(int socket_fd, const char *type)
         return false;
     }
 
-    add_message_header(root, type);
+    if (!add_message_type(root, type)) {
+        cJSON_Delete(root);
+        return false;
+    }
     return send_direct_json(socket_fd, root);
+}
+
+static bool receive_line_until(int socket_fd,
+                               TickType_t deadline,
+                               char *output,
+                               size_t output_size,
+                               size_t *output_length)
+{
+    if (output == NULL || output_size < 2U || output_length == NULL) {
+        return false;
+    }
+
+    size_t length = 0;
+    while ((int32_t)(deadline - xTaskGetTickCount()) > 0) {
+        TickType_t remaining_ticks = deadline - xTaskGetTickCount();
+        uint32_t remaining_ms = (uint32_t)pdTICKS_TO_MS(remaining_ticks);
+        if (remaining_ms > 100U) {
+            remaining_ms = 100U;
+        }
+        if (remaining_ms == 0U) {
+            remaining_ms = 1U;
+        }
+
+        int ready = wait_for_socket(socket_fd, true, remaining_ms);
+        if (ready < 0) {
+            return false;
+        }
+        if (ready == 0) {
+            continue;
+        }
+
+        char chunk[128];
+        ssize_t received = recv(socket_fd, chunk, sizeof(chunk), 0);
+        if (received <= 0) {
+            if (received < 0 &&
+                (errno == EINTR || errno == EAGAIN ||
+                 errno == EWOULDBLOCK)) {
+                continue;
+            }
+            return false;
+        }
+
+        for (ssize_t i = 0; i < received; ++i) {
+            unsigned char byte = (unsigned char)chunk[i];
+            if (byte == '\n') {
+                while (length > 0U && output[length - 1U] == '\r') {
+                    length--;
+                }
+                if (length == 0U) {
+                    continue;
+                }
+                output[length] = '\0';
+                *output_length = length;
+                return true;
+            }
+            if (byte == '\0' || length + 1U >= output_size) {
+                return false;
+            }
+            output[length++] = (char)byte;
+        }
+    }
+    return false;
+}
+
+static cJSON *parse_exact_object(const char *data, size_t length)
+{
+    const char *parse_end = NULL;
+    cJSON *root = cJSON_ParseWithLengthOpts(data,
+                                            length,
+                                            &parse_end,
+                                            false);
+    if (root == NULL || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    while (parse_end != NULL && parse_end < data + length &&
+           (*parse_end == ' ' || *parse_end == '\t' ||
+            *parse_end == '\r' || *parse_end == '\n')) {
+        parse_end++;
+    }
+    if (parse_end != data + length) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    return root;
+}
+
+static bool send_auth_message(int socket_fd,
+                              const char *type,
+                              const char *name1,
+                              const char *value1,
+                              const char *name2,
+                              const char *value2)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!add_message_type(root, type) ||
+        (name1 != NULL &&
+         cJSON_AddStringToObject(root, name1, value1) == NULL) ||
+        (name2 != NULL &&
+         cJSON_AddStringToObject(root, name2, value2) == NULL)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    return send_direct_json(socket_fd, root);
+}
+
+static bool authenticate_robot_master(int socket_fd)
+{
+    const app_config_t *config = app_config_get();
+    char client_nonce[COMM_AUTH_NONCE_HEX_LEN + 1];
+    if (!comm_auth_generate_nonce(client_nonce) ||
+        !send_auth_message(socket_fd,
+                           TCP_AUTH_TYPE_HELLO,
+                           "client_nonce",
+                           client_nonce,
+                           NULL,
+                           NULL)) {
+        return false;
+    }
+
+    TickType_t deadline =
+        xTaskGetTickCount() + pdMS_TO_TICKS(TCP_AUTH_TIMEOUT_MS);
+    char frame[TCP_COMMAND_MAX_PAYLOAD + 1];
+    size_t frame_length = 0;
+    if (!receive_line_until(socket_fd,
+                            deadline,
+                            frame,
+                            sizeof(frame),
+                            &frame_length)) {
+        ESP_LOGW(TAG, "authentication challenge timeout");
+        return false;
+    }
+
+    cJSON *challenge = parse_exact_object(frame, frame_length);
+    const cJSON *type = challenge != NULL
+                            ? cJSON_GetObjectItemCaseSensitive(challenge,
+                                                               "type")
+                            : NULL;
+    const cJSON *echoed_client_nonce =
+        challenge != NULL
+            ? cJSON_GetObjectItemCaseSensitive(challenge, "client_nonce")
+            : NULL;
+    const cJSON *server_nonce =
+        challenge != NULL
+            ? cJSON_GetObjectItemCaseSensitive(challenge, "server_nonce")
+            : NULL;
+    const cJSON *server_proof =
+        challenge != NULL
+            ? cJSON_GetObjectItemCaseSensitive(challenge, "server_proof")
+            : NULL;
+
+    bool fields_valid = cJSON_IsString(type) &&
+                        strcmp(cJSON_GetStringValue(type),
+                               TCP_AUTH_TYPE_CHALLENGE) == 0 &&
+                        cJSON_IsString(echoed_client_nonce) &&
+                        strcmp(cJSON_GetStringValue(echoed_client_nonce),
+                               client_nonce) == 0 &&
+                        cJSON_IsString(server_nonce) &&
+                        strlen(cJSON_GetStringValue(server_nonce)) ==
+                            COMM_AUTH_NONCE_HEX_LEN &&
+                        cJSON_IsString(server_proof);
+
+    char expected_server_proof[COMM_AUTH_PROOF_HEX_LEN + 1];
+    char client_proof[COMM_AUTH_PROOF_HEX_LEN + 1];
+    bool proof_valid = fields_valid &&
+                       comm_auth_build_proof(
+                           config->comm_psk,
+                           "server",
+                           client_nonce,
+                           cJSON_GetStringValue(server_nonce),
+                           expected_server_proof) &&
+                       comm_auth_verify_proof(
+                           expected_server_proof,
+                           cJSON_GetStringValue(server_proof)) &&
+                       comm_auth_build_proof(
+                           config->comm_psk,
+                           "client",
+                           client_nonce,
+                           cJSON_GetStringValue(server_nonce),
+                           client_proof);
+    cJSON_Delete(challenge);
+    if (!proof_valid) {
+        ESP_LOGW(TAG, "robot master authentication proof rejected");
+        return false;
+    }
+
+    if (!send_auth_message(socket_fd,
+                           TCP_AUTH_TYPE_RESPONSE,
+                           "client_proof",
+                           client_proof,
+                           NULL,
+                           NULL)) {
+        return false;
+    }
+
+    frame_length = 0;
+    if (!receive_line_until(socket_fd,
+                            deadline,
+                            frame,
+                            sizeof(frame),
+                            &frame_length)) {
+        ESP_LOGW(TAG, "authentication confirmation timeout");
+        return false;
+    }
+    cJSON *confirmation = parse_exact_object(frame, frame_length);
+    type = confirmation != NULL
+               ? cJSON_GetObjectItemCaseSensitive(confirmation, "type")
+               : NULL;
+    bool authenticated = cJSON_IsString(type) &&
+                         strcmp(cJSON_GetStringValue(type),
+                                TCP_AUTH_TYPE_OK) == 0;
+    cJSON_Delete(confirmation);
+    return authenticated;
 }
 
 static bool configure_connected_socket(int socket_fd)
@@ -501,7 +777,7 @@ static bool parse_discovery_reply(const char *payload,
     memcpy(json, payload, payload_length);
     json[payload_length] = '\0';
 
-    cJSON *root = cJSON_Parse(json);
+    cJSON *root = parse_exact_object(json, payload_length);
     if (root == NULL) {
         ESP_LOGW(TAG, "invalid UDP discovery reply ignored: %.*s",
                  (int)payload_length,
@@ -512,11 +788,9 @@ static bool parse_discovery_reply(const char *payload,
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     const cJSON *tcp_port =
         cJSON_GetObjectItemCaseSensitive(root, "tcp_port");
-    if (tcp_port == NULL) {
-        tcp_port = cJSON_GetObjectItemCaseSensitive(root, "port");
-    }
 
-    bool valid = cJSON_IsString(type) &&
+    bool valid = cJSON_GetArraySize(root) == 2 &&
+                 cJSON_IsString(type) &&
                  strcmp(type->valuestring, ROBOT_DISCOVERY_REPLY_TYPE) == 0 &&
                  cJSON_IsNumber(tcp_port) &&
                  tcp_port->valueint > 0 &&
@@ -591,21 +865,18 @@ static bool get_subnet_broadcast_address(uint32_t *address)
     return true;
 }
 
-static bool get_gateway_tcp_endpoint(robot_tcp_endpoint_t *endpoint)
+static bool sender_is_on_local_subnet(const struct sockaddr_in *sender)
 {
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_netif_ip_info_t ip_info = {0};
-    if (netif == NULL ||
+    if (sender == NULL || netif == NULL ||
         esp_netif_get_ip_info(netif, &ip_info) != ESP_OK ||
-        ip_info.gw.addr == 0U) {
+        ip_info.ip.addr == 0U || ip_info.netmask.addr == 0U) {
         return false;
     }
 
-    memset(endpoint, 0, sizeof(*endpoint));
-    endpoint->address.sin_family = AF_INET;
-    endpoint->address.sin_port = htons(TCP_COMM_DEFAULT_TCP_PORT);
-    endpoint->address.sin_addr.s_addr = ip_info.gw.addr;
-    return true;
+    return (sender->sin_addr.s_addr & ip_info.netmask.addr) ==
+           (ip_info.ip.addr & ip_info.netmask.addr);
 }
 
 static bool send_discovery_packet(int socket_fd, uint32_t address)
@@ -695,6 +966,11 @@ static bool wait_for_discovery_reply(int socket_fd,
             return false;
         }
 
+        if (!sender_is_on_local_subnet(&sender)) {
+            ESP_LOGW(TAG, "UDP discovery reply outside local subnet ignored");
+            continue;
+        }
+
         if (parse_discovery_reply(reply,
                                   (size_t)received,
                                   &sender,
@@ -729,10 +1005,11 @@ static bool discover_robot_master(robot_tcp_endpoint_t *endpoint)
 {
     int socket_fd = create_discovery_socket();
     if (socket_fd < 0) {
-        wait_before_next_discovery(ROBOT_DISCOVERY_INTERVAL_MS);
+        wait_before_next_discovery(ROBOT_DISCOVERY_BACKOFF_INITIAL_MS);
         return false;
     }
 
+    uint32_t backoff_ms = ROBOT_DISCOVERY_BACKOFF_INITIAL_MS;
     while (wifi_sta_is_connected()) {
         if (send_discovery_broadcast(socket_fd) &&
             wait_for_discovery_reply(socket_fd, endpoint)) {
@@ -740,18 +1017,18 @@ static bool discover_robot_master(robot_tcp_endpoint_t *endpoint)
             return true;
         }
 
-        if (get_gateway_tcp_endpoint(endpoint)) {
-            char ip[16];
-            endpoint_ip_to_string(endpoint, ip, sizeof(ip));
-            ESP_LOGW(TAG,
-                     "UDP discovery reply timeout; trying WiFi gateway fallback %s:%u",
-                     ip,
-                     ntohs(endpoint->address.sin_port));
-            close(socket_fd);
-            return true;
+        uint32_t jitter_ms =
+            esp_random() % (ROBOT_DISCOVERY_JITTER_MAX_MS + 1U);
+        ESP_LOGW(TAG,
+                 "UDP discovery reply timeout; retrying in %lu ms",
+                 (unsigned long)(backoff_ms + jitter_ms));
+        wait_before_next_discovery(backoff_ms + jitter_ms);
+        if (backoff_ms < ROBOT_DISCOVERY_BACKOFF_MAX_MS) {
+            uint32_t doubled = backoff_ms * 2U;
+            backoff_ms = doubled < ROBOT_DISCOVERY_BACKOFF_MAX_MS
+                             ? doubled
+                             : ROBOT_DISCOVERY_BACKOFF_MAX_MS;
         }
-
-        wait_before_next_discovery(ROBOT_DISCOVERY_INTERVAL_MS);
     }
 
     close(socket_fd);
@@ -816,7 +1093,7 @@ static int connect_to_server(const robot_tcp_endpoint_t *endpoint)
 typedef enum {
     TCP_CONTROL_FRAME_NONE,
     TCP_CONTROL_FRAME_HEARTBEAT,
-    TCP_CONTROL_FRAME_HEARTBEAT_ACK,
+    TCP_CONTROL_FRAME_ALIVE,
 } tcp_control_frame_t;
 
 static tcp_control_frame_t parse_control_frame(const char *data,
@@ -847,8 +1124,8 @@ static tcp_control_frame_t parse_control_frame(const char *data,
     tcp_control_frame_t frame = TCP_CONTROL_FRAME_NONE;
     if (cJSON_IsString(type)) {
         const char *value = cJSON_GetStringValue(type);
-        if (strcmp(value, TCP_CONTROL_TYPE_HEARTBEAT_ACK) == 0) {
-            frame = TCP_CONTROL_FRAME_HEARTBEAT_ACK;
+        if (strcmp(value, TCP_CONTROL_TYPE_ALIVE) == 0) {
+            frame = TCP_CONTROL_FRAME_ALIVE;
         } else if (strcmp(value, TCP_CONTROL_TYPE_HEARTBEAT) == 0) {
             frame = TCP_CONTROL_FRAME_HEARTBEAT;
         }
@@ -861,7 +1138,7 @@ static tcp_control_frame_t parse_control_frame(const char *data,
 static bool handle_complete_command_line(int socket_fd,
                                          uint32_t generation,
                                          tcp_rx_state_t *state,
-                                         bool *heartbeat_ack_received)
+                                         bool *alive_received)
 {
     while (state->length > 0 &&
            state->data[state->length - 1U] == '\r') {
@@ -870,18 +1147,18 @@ static bool handle_complete_command_line(int socket_fd,
 
     if (state->discarding) {
         ESP_LOGW(TAG, "oversized or invalid TCP command frame rejected");
-        tcp_comm_publish_reply("", "rejected", "INVALID_FRAME");
+        tcp_comm_publish_command_state("", "fault");
     } else if (state->length > 0 && s_command_callback != NULL) {
         state->data[state->length] = '\0';
         tcp_control_frame_t control =
             parse_control_frame(state->data, state->length);
-        if (control == TCP_CONTROL_FRAME_HEARTBEAT_ACK) {
-            if (heartbeat_ack_received != NULL) {
-                *heartbeat_ack_received = true;
+        if (control == TCP_CONTROL_FRAME_ALIVE) {
+            if (alive_received != NULL) {
+                *alive_received = true;
             }
         } else if (control == TCP_CONTROL_FRAME_HEARTBEAT) {
             if (!send_control_message(socket_fd,
-                                      TCP_CONTROL_TYPE_HEARTBEAT_ACK)) {
+                                      TCP_CONTROL_TYPE_ALIVE)) {
                 return false;
             }
         } else {
@@ -899,7 +1176,7 @@ static bool process_received_bytes(int socket_fd,
                                    tcp_rx_state_t *state,
                                    const char *data,
                                    size_t length,
-                                   bool *heartbeat_ack_received)
+                                   bool *alive_received)
 {
     for (size_t i = 0; i < length; ++i) {
         unsigned char byte = (unsigned char)data[i];
@@ -907,7 +1184,7 @@ static bool process_received_bytes(int socket_fd,
             if (!handle_complete_command_line(socket_fd,
                                               generation,
                                               state,
-                                              heartbeat_ack_received)) {
+                                              alive_received)) {
                 return false;
             }
             continue;
@@ -947,16 +1224,28 @@ static void tcp_client_task(void *arg)
 
     while (1) {
         if (!wifi_sta_is_connected()) {
+            set_state(TCP_COMM_STATE_WAIT_WIFI);
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
 
+        if (!app_config_comm_auth_ready()) {
+            set_state(TCP_COMM_STATE_AUTH_REQUIRED);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        set_state(TCP_COMM_STATE_DISCOVERING);
         robot_tcp_endpoint_t endpoint = {0};
         if (!discover_robot_master(&endpoint)) {
+            set_state(wifi_sta_is_connected()
+                          ? TCP_COMM_STATE_RECONNECT_BACKOFF
+                          : TCP_COMM_STATE_WAIT_WIFI);
             wait_before_reconnect(config->tcp_reconnect_ms);
             continue;
         }
 
+        set_state(TCP_COMM_STATE_CONNECTING);
         int socket_fd = connect_to_server(&endpoint);
         if (socket_fd < 0) {
             char ip[16];
@@ -965,6 +1254,18 @@ static void tcp_client_task(void *arg)
                      "TCP connect failed: server=%s:%u; rediscovering",
                      ip,
                      ntohs(endpoint.address.sin_port));
+            set_state(TCP_COMM_STATE_RECONNECT_BACKOFF);
+            wait_before_reconnect(config->tcp_reconnect_ms);
+            continue;
+        }
+
+        set_state(TCP_COMM_STATE_AUTHENTICATING);
+        if (!authenticate_robot_master(socket_fd)) {
+            ESP_LOGW(TAG,
+                     "robot master authentication failed; rediscovering");
+            shutdown(socket_fd, SHUT_RDWR);
+            close(socket_fd);
+            set_state(TCP_COMM_STATE_RECONNECT_BACKOFF);
             wait_before_reconnect(config->tcp_reconnect_ms);
             continue;
         }
@@ -979,26 +1280,27 @@ static void tcp_client_task(void *arg)
             ESP_LOGW(TAG, "TCP online message failed; reconnecting");
             shutdown(socket_fd, SHUT_RDWR);
             close(socket_fd);
+            set_state(TCP_COMM_STATE_RECONNECT_BACKOFF);
             wait_before_reconnect(config->tcp_reconnect_ms);
             continue;
         }
 
         atomic_store(&s_connected, true);
+        set_state(TCP_COMM_STATE_ONLINE);
         atomic_store(&s_force_status_publish, true);
         tcp_comm_publish_status_now();
         char ip[16];
         endpoint_ip_to_string(&endpoint, ip, sizeof(ip));
         ESP_LOGI(TAG,
-                 "robot TCP channel ready: server=%s:%lu, device_id=%s",
+                 "authenticated robot TCP channel ready: server=%s:%lu",
                  ip,
-                 (unsigned long)ntohs(endpoint.address.sin_port),
-                 config->device_id);
+                 (unsigned long)ntohs(endpoint.address.sin_port));
 
         tcp_rx_state_t rx_state = {0};
         bool connection_healthy = flush_tx_queue(socket_fd, generation);
         TickType_t last_heartbeat_sent = xTaskGetTickCount();
-        TickType_t heartbeat_deadline = 0;
-        bool heartbeat_ack_pending = false;
+        TickType_t alive_deadline = 0;
+        bool alive_pending = false;
         while (connection_healthy && wifi_sta_is_connected() &&
                !atomic_load(&s_disconnect_requested)) {
             if (!flush_tx_queue(socket_fd, generation)) {
@@ -1007,14 +1309,14 @@ static void tcp_client_task(void *arg)
             }
 
             TickType_t now = xTaskGetTickCount();
-            if (heartbeat_ack_pending &&
-                (int32_t)(now - heartbeat_deadline) >= 0) {
+            if (alive_pending &&
+                (int32_t)(now - alive_deadline) >= 0) {
                 ESP_LOGW(TAG,
-                         "TCP heartbeat ack timeout; reconnecting");
+                         "TCP alive timeout; reconnecting");
                 connection_healthy = false;
                 break;
             }
-            if (!heartbeat_ack_pending &&
+            if (!alive_pending &&
                 (now - last_heartbeat_sent) >=
                     pdMS_TO_TICKS(TCP_HEARTBEAT_INTERVAL_MS)) {
                 if (!send_control_message(socket_fd,
@@ -1024,9 +1326,9 @@ static void tcp_client_task(void *arg)
                     break;
                 }
                 last_heartbeat_sent = now;
-                heartbeat_deadline =
-                    now + pdMS_TO_TICKS(TCP_HEARTBEAT_ACK_TIMEOUT_MS);
-                heartbeat_ack_pending = true;
+                alive_deadline =
+                    now + pdMS_TO_TICKS(TCP_ALIVE_TIMEOUT_MS);
+                alive_pending = true;
             }
 
             int read_ready = wait_for_socket(socket_fd,
@@ -1061,16 +1363,16 @@ static void tcp_client_task(void *arg)
                 break;
             }
 
-            bool heartbeat_ack_received = false;
+            bool alive_received = false;
             connection_healthy = process_received_bytes(
                 socket_fd,
                 generation,
                 &rx_state,
                 received,
                 (size_t)received_length,
-                &heartbeat_ack_received);
-            if (heartbeat_ack_received) {
-                heartbeat_ack_pending = false;
+                &alive_received);
+            if (alive_received) {
+                alive_pending = false;
             }
         }
 
@@ -1080,18 +1382,22 @@ static void tcp_client_task(void *arg)
         xQueueReset(s_tx_queue);
         atomic_store(&s_force_status_publish, true);
         ESP_LOGW(TAG, "robot TCP channel disconnected; automatic reconnect enabled");
+        set_state(wifi_sta_is_connected()
+                      ? TCP_COMM_STATE_RECONNECT_BACKOFF
+                      : TCP_COMM_STATE_WAIT_WIFI);
         wait_before_reconnect(config->tcp_reconnect_ms);
     }
 }
 
 void tcp_comm_start(tcp_command_callback_t command_callback)
 {
-    const app_config_t *config = app_config_get();
     s_command_callback = command_callback;
 
     if (s_started) {
         return;
     }
+
+    set_state(TCP_COMM_STATE_WAIT_WIFI);
 
     s_tx_queue = xQueueCreate(TCP_TX_QUEUE_LENGTH,
                               sizeof(tcp_tx_frame_t));
@@ -1115,7 +1421,7 @@ void tcp_comm_start(tcp_command_callback_t command_callback)
 
     s_started = true;
     ESP_LOGI(TAG,
-             "TCP client started: discovery_port=%u, device_id=%s",
+             "TCP client started: discovery_port=%u, authentication=%s",
              TCP_COMM_DISCOVERY_PORT,
-             config->device_id);
+             app_config_comm_auth_ready() ? "configured" : "required");
 }

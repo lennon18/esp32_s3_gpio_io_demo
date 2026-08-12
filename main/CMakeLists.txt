@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "app_config.c"
+        "comm_auth.c"
         "command_router.c"
         "door_command.c"
         "door_common.c"
@@ -20,8 +21,10 @@ idf_component_register(
         esp_adc
         esp_event
         esp_netif
+        esp_timer
         esp_wifi
         json
         lwip
+        mbedtls
         nvs_flash
 )

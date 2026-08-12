@@ -1,1 +1,0 @@
-could not open port '\\\\.\\COM14': PermissionError(13, '拒绝访问。', None, 5)

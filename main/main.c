@@ -3,12 +3,14 @@
 #include <string.h>
 
 #include "app_config.h"
+#include "cJSON.h"
 #include "command_router.h"
 #include "door_common.h"
 #include "door_controller.h"
 #include "door_safety.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "left_door.h"
@@ -28,14 +30,14 @@
 
 static const char *TAG = "door_main";
 
-#define SERIAL_COMMAND_MAX_LEN 95
+#define SERIAL_COMMAND_MAX_LEN 255
 #define SERIAL_TASK_STACK 4096
 #define SERIAL_TASK_PRIORITY 5
 
 static void print_serial_help(void)
 {
     ESP_LOGI(TAG,
-             "commands: status, netstatus, safety, open_left, close_left, open_right, close_right, open_all, close_all, stop, reset, oledtest");
+             "commands: status, netstatus, netcfg show|set|reset|auth|auth-reset, safety, open_left, close_left, open_right, close_right, open_all, close_all, stop, reset, oledtest");
     if (app_config_get()->right_door_enabled) {
         ESP_LOGI(TAG,
                  "dual-door mode: left=GPIO1/2/3 limits=GPIO8/9, right=GPIO4/5/6 limits=GPIO10/11");
@@ -43,6 +45,128 @@ static void print_serial_help(void)
         ESP_LOGI(TAG,
                  "left-door mode: right motor and GPIO10/11 limits are disabled");
     }
+}
+
+static void restart_after_network_change(void)
+{
+    ESP_LOGI(TAG, "network configuration saved; restarting controller");
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+}
+
+static bool handle_network_config_command(const char *line)
+{
+    if (strcmp(line, "netcfg show") == 0) {
+        const app_config_t *config = app_config_get();
+        ESP_LOGI(TAG,
+                 "network config: ssid=%s, password=%s, auth=%s, tcp_state=%s",
+                 config->wifi_ssid[0] != '\0' ? config->wifi_ssid : "<empty>",
+                 config->wifi_password[0] != '\0' ? "configured" : "open",
+                 app_config_comm_auth_ready() ? "configured" : "not_configured",
+                 tcp_comm_state_name(tcp_comm_get_state()));
+        return true;
+    }
+
+    if (strcmp(line, "netcfg reset") == 0) {
+        if (door_controller_is_busy()) {
+            ESP_LOGW(TAG, "network reset rejected while a door is moving");
+            return true;
+        }
+
+        esp_err_t err = app_config_clear_network_override();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "network reset failed: %s", esp_err_to_name(err));
+            return true;
+        }
+        restart_after_network_change();
+        return true;
+    }
+
+    if (strcmp(line, "netcfg auth-reset") == 0) {
+        if (door_controller_is_busy()) {
+            ESP_LOGW(TAG, "authentication reset rejected while a door is moving");
+            return true;
+        }
+
+        esp_err_t err = app_config_clear_comm_psk();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "authentication reset failed: %s", esp_err_to_name(err));
+            return true;
+        }
+        restart_after_network_change();
+        return true;
+    }
+
+    static const char auth_prefix[] = "netcfg auth ";
+    if (strncmp(line, auth_prefix, sizeof(auth_prefix) - 1U) == 0) {
+        if (door_controller_is_busy()) {
+            ESP_LOGW(TAG, "authentication update rejected while a door is moving");
+            return true;
+        }
+
+        const char *json = line + sizeof(auth_prefix) - 1U;
+        cJSON *root = cJSON_Parse(json);
+        const cJSON *psk = root != NULL
+                               ? cJSON_GetObjectItemCaseSensitive(root, "psk")
+                               : NULL;
+        if (!cJSON_IsObject(root) || !cJSON_IsString(psk)) {
+            ESP_LOGE(TAG,
+                     "usage: netcfg auth {\"psk\":\"64 hexadecimal characters\"}");
+            cJSON_Delete(root);
+            return true;
+        }
+
+        esp_err_t err = app_config_save_comm_psk(cJSON_GetStringValue(psk));
+        cJSON_Delete(root);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG,
+                     "authentication key rejected: expected 64 hexadecimal characters: %s",
+                     esp_err_to_name(err));
+            return true;
+        }
+        restart_after_network_change();
+        return true;
+    }
+
+    static const char prefix[] = "netcfg set ";
+    if (strncmp(line, prefix, sizeof(prefix) - 1U) != 0) {
+        return false;
+    }
+
+    if (door_controller_is_busy()) {
+        ESP_LOGW(TAG, "network update rejected while a door is moving");
+        return true;
+    }
+
+    const char *json = line + sizeof(prefix) - 1U;
+    cJSON *root = cJSON_Parse(json);
+    const cJSON *ssid = root != NULL
+                            ? cJSON_GetObjectItemCaseSensitive(root, "ssid")
+                            : NULL;
+    const cJSON *password = root != NULL
+                                ? cJSON_GetObjectItemCaseSensitive(root,
+                                                                   "password")
+                                : NULL;
+    if (!cJSON_IsObject(root) || !cJSON_IsString(ssid) ||
+        !cJSON_IsString(password)) {
+        ESP_LOGE(TAG,
+                 "usage: netcfg set {\"ssid\":\"Router24G\",\"password\":\"12345678\"}");
+        cJSON_Delete(root);
+        return true;
+    }
+
+    esp_err_t err = app_config_save_network(cJSON_GetStringValue(ssid),
+                                             cJSON_GetStringValue(password));
+    cJSON_Delete(root);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG,
+                 "network update rejected: invalid SSID/password or NVS error: %s",
+                 esp_err_to_name(err));
+        return true;
+    }
+
+    restart_after_network_change();
+    return true;
 }
 
 static void serial_command_task(void *arg)
@@ -76,7 +200,16 @@ static void serial_command_task(void *arg)
 
             line[length] = '\0';
             length = 0;
-            ESP_LOGI(TAG, "serial input: %s", line);
+            if (strncmp(line, "netcfg", 6U) == 0 ||
+                strstr(line, "\"password\"") != NULL) {
+                ESP_LOGI(TAG, "serial input: netcfg command <credentials redacted>");
+            } else {
+                ESP_LOGI(TAG, "serial input: %s", line);
+            }
+
+            if (handle_network_config_command(line)) {
+                continue;
+            }
 
             if (strcmp(line, "oledtest") == 0 ||
                 strcmp(line, "displaytest") == 0) {
@@ -91,15 +224,15 @@ static void serial_command_task(void *arg)
             }
 
             if (strcmp(line, "netstatus") == 0) {
-                const app_config_t *config = app_config_get();
                 ESP_LOGI(TAG,
-                         "network: wifi=%s, tcp=%s, discovery_udp=%u, default_tcp=%u, config_valid=%s, device_id=%s",
+                         "network: wifi=%s, tcp=%s, tcp_state=%s, discovery_udp=%u, default_tcp=%u, config_valid=%s, auth=%s",
                          wifi_sta_is_connected() ? "connected" : "disconnected",
                          tcp_comm_is_connected() ? "ready" : "not_ready",
+                         tcp_comm_state_name(tcp_comm_get_state()),
                          TCP_COMM_DISCOVERY_PORT,
                          TCP_COMM_DEFAULT_TCP_PORT,
                          app_config_is_valid() ? "yes" : "no",
-                         config->device_id);
+                         app_config_comm_auth_ready() ? "configured" : "not_configured");
                 continue;
             }
 

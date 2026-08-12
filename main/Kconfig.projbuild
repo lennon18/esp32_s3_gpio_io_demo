@@ -19,13 +19,6 @@ menu "Door Controller Network and Safety Configuration"
         help
             WiFi always reconnects. This value controls how often a warning is printed.
 
-    config DOOR_TCP_SERVER_HOST
-        string "Robot computer TCP server address"
-        default ""
-        help
-            IPv4 address or host name of the robot computer hotspot adapter.
-            Example: 192.168.137.1. Leave empty to disable remote commands.
-
     config DOOR_TCP_SERVER_PORT
         int "Robot computer TCP server port"
         default 8888
@@ -34,11 +27,14 @@ menu "Door Controller Network and Safety Configuration"
             One full-duplex TCP connection carries commands, replies, status,
             faults, and online messages.
 
-    config DOOR_DEVICE_ID
-        string "Cabinet device ID"
-        default "medicine_cabinet_01"
+    config DOOR_COMM_PSK
+        string "Communication pre-shared key (64 hexadecimal characters)"
+        default ""
         help
-            Included in every message sent to the robot computer.
+            Leave empty in source control. Provision the same random 256-bit
+            key into ESP32 NVS over USB serial and into ROBOT_CONTROL_PSK on
+            the robot computer. Network door commands remain disabled until a
+            valid key is configured.
 
     config DOOR_TCP_STATUS_INTERVAL_MS
         int "TCP periodic status interval (ms)"

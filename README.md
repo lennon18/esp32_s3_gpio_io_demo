@@ -2,7 +2,8 @@
 
 本项目使用 ESP-IDF 5.4.2，实现左右双门药柜电机、NC 常闭限位开关、
 ADC 电流保护、急停状态检测、OLED、Wi-Fi STA 和单端口 TCP 长连接通信。
-当前现场方案由机器人电脑开启热点并运行 TCP 服务端，不需要互联网或 MQTT Broker。
+当前现场方案由药店路由器提供 2.4 GHz Wi-Fi，机器人电脑和 ESP32-S3 连接同一
+局域网。机器人电脑运行 UDP 发现和 TCP 服务，不需要固定电脑 IP、互联网或 MQTT Broker。
 这项方案替代需求说明书 V1.0 中的 MQTT 3.1.1 通信章节；正式验收前应同步修订
 需求书和机器人端接口文档，门控及电气安全要求不变。
 
@@ -13,7 +14,7 @@ ADC 电流保护、急停状态检测、OLED、Wi-Fi STA 和单端口 TCP 长连
 - 初始位置为 `unknown` 时只允许关门归位、停止或查询状态。
 - 右门电机和右门限位安装完成后，把 `DOOR_RIGHT_ENABLED` 设为 `1` 即可启用右门。
 - A/B 换向前至少停止 200 ms。
-- 目标限位连续有效 50 ms 后停止；同一门两个限位同时有效会锁存故障。
+- 运动中目标限位连续有效 20 ms 后立即停机，再在断电状态下稳定确认 50 ms；同一门两个限位同时有效会锁存故障。
 - 开关门不再按固定运行时间停止，正常动作只在目标限位连续有效后停止。
 - 开门持续过流会立即停止并锁存 `OVERCURRENT`。
 - 关门持续过流会停止、等待换向保护时间、短时反向释放并锁存 `ANTI_PINCH`。
@@ -28,6 +29,7 @@ ADC 电流保护、急停状态检测、OLED、Wi-Fi STA 和单端口 TCP 长连
 | --- | --- |
 | `main/main.c` | 初始化顺序和串口输入 |
 | `main/app_config.c` | menuconfig 默认配置和 NVS 覆盖 |
+| `main/comm_auth.c` | 通信 PSK 校验、随机数和 HMAC-SHA256 证明 |
 | `main/command_router.c` | 串口/TCP 命令统一路由和重复命令过滤 |
 | `main/door_controller.c` | 左右门单任务动作状态机、互锁、限位和停止 |
 | `main/door_safety.c` | 急停输入、ADC 零点采样和电流检测 |
@@ -40,6 +42,9 @@ ADC 电流保护、急停状态检测、OLED、Wi-Fi STA 和单端口 TCP 长连
 | `main/tcp_comm.c` | TCP 连接、JSON 分帧、收发队列、重连和定时状态上报 |
 | `main/oled_display.c` | OLED 中文状态显示 |
 | `tools/door_tcp_server.py` | 机器人电脑端的单端口联调服务器 |
+
+根目录 `CMakeLists.txt` 只构建 `main/` 下的 ESP-IDF 固件。`src/` 是早期 Arduino
+Framework 通信草稿，不参与当前固件编译，也不应与 `main/tcp_comm.c` 混用。
 
 ## GPIO 分配
 
@@ -58,6 +63,11 @@ ADC 电流保护、急停状态检测、OLED、Wi-Fi STA 和单端口 TCP 长连
 ```text
 status       查询当前状态
 netstatus    查询 Wi-Fi、TCP 和服务器配置状态
+netcfg show  查询当前路由器配置，不显示密码
+netcfg set {"ssid":"Router24G","password":"12345678"}  更新路由器配置并重启
+netcfg reset 清除网络 NVS 覆盖，恢复 menuconfig 默认值并重启
+netcfg auth {"psk":"64位十六进制密钥"}  写入通信密钥并重启
+netcfg auth-reset  清除通信密钥并重启；网络开关门随即禁用
 safety       查询急停和 ADC 电流零点/当前偏差
 open_left    打开左门
 close_left   关闭左门
@@ -93,17 +103,17 @@ reset_fault
 
 ## UDP 发现和 TCP 协议
 
-机器人电脑同时承担热点、UDP 发现服务和 TCP 服务。ESP32 连接热点后向 UDP
-`5000` 端口广播 `DISCOVER_ROBOT`，电脑回复以下 JSON：
+机器人电脑和 ESP32 连接同一个药店路由器。电脑承担 UDP 发现服务和 TCP 服务，
+ESP32 通过 DHCP 获得地址后向 UDP `5000` 端口广播 `DISCOVER_ROBOT`。电脑回复：
 
 ```json
 {"type":"robot_master","tcp_port":8888}
 ```
 
 ESP32 使用回复报文的源 IP 和 `tcp_port` 建立 TCP 长连接，因此不需要固定电脑
-IP。发现响应超时时，会尝试热点网关 IP 的 TCP `8888` 端口。一个 TCP 连接同时
-传输命令、回执、状态、故障和心跳，不使用 MQTT Broker。设备 ID 默认是
-`medicine_cabinet_01`。
+IP、固定 MAC 或特定网段。发现超时后按退避和随机抖动重新广播；TCP 连接或鉴权
+失败后也重新执行发现。UDP 回复本身不可信，只有完成下述双向鉴权后才能接收门命令。
+协议不包含 `device_id` 或 `robot_id`，也不使用 MQTT/Broker。
 
 ```text
 机器人电脑：UDP 服务端监听 0.0.0.0:5000，TCP 服务端监听 0.0.0.0:8888
@@ -113,16 +123,32 @@ ESP32：UDP 广播发现后，作为 TCP 客户端连接机器人电脑
 每个消息都是一行 UTF-8 JSON，以 `\n` 结束。TCP 可能粘包或拆包，双方必须按
 换行符分帧，不能把一次 `recv()` 当成一条完整消息。ESP32 接收的单条命令最多
 256 字节。`cmd_id` 长度为 1 至 32，只允许英文字母、数字、`-`、`_` 和 `.`。
-机器人命令格式：
 
-```json
-{"type":"command","protocol_version":1,"cmd_id":"0001","command":"open_left"}
+### TCP 双向鉴权
+
+TCP 建立后先使用每台设备独立的 256 位预共享密钥执行 HMAC-SHA256 挑战应答：
+
+```text
+ESP32 -> PC  auth_hello(client_nonce)
+PC -> ESP32  auth_challenge(client_nonce, server_nonce, server_proof)
+ESP32 -> PC  auth_response(client_proof)
+PC -> ESP32  auth_ok
 ```
 
-为兼容原命令格式，ESP32 当前也接受省略 `type` 和 `protocol_version` 的命令；
-新机器人软件应始终发送这两个字段。
+双方证明内容分别是 `server|client_nonce|server_nonce` 和
+`client|client_nonce|server_nonce`。随机数每次连接重新生成，密钥不在网络上传输。
+任一证明错误或 5 秒内未完成鉴权都会关闭连接。ESP32 未配置密钥时保持
+`auth_required`，串口门控仍可用，但网络门命令完全禁用。
 
-正式命令包括：
+### 命令和状态
+
+机器人命令固定为：
+
+```json
+{"cmd_id":"1001","command":"open_left"}
+```
+
+支持的命令包括：
 
 ```text
 open_left
@@ -138,56 +164,49 @@ close_all
 
 兼容旧单门软件时，`open` 和 `close` 分别等同于 `open_left` 和
 `close_left`。当前右门硬件未安装，`CONFIG_DOOR_RIGHT_ENABLED=0`，因此
-`open_right` 和 `close_right` 会返回 `INTERLOCK_BLOCKED`；`open_all` 和
+`open_right` 和 `close_right` 会返回 `fault`；`open_all` 和
 `close_all` 会自动按左门命令执行。右门硬件和限位安装完成后，将
 `CONFIG_DOOR_RIGHT_ENABLED` 改为 `1` 并重新烧录即可启用真实双门动作。
 
-应答分为接收和最终结果。最近 32 条 `cmd_id` 和结果持久化在 NVS；
-相同 `cmd_id` 不会再次执行，只会重发已缓存结果：
+ESP32 对运动命令先返回执行中状态，触发目标限位或失败后再返回最终状态：
 
 ```json
-{"type":"reply","protocol_version":1,"device_id":"medicine_cabinet_01","cmd_id":"0001","stage":"accepted","code":"OK"}
-{"type":"reply","protocol_version":1,"device_id":"medicine_cabinet_01","cmd_id":"0001","stage":"completed","code":"OK"}
+{"cmd_id":"1001","state":"opening"}
+{"cmd_id":"1001","state":"opened"}
 ```
 
-失败或拒绝示例：
+`state` 只使用 `opening`、`opened`、`closing`、`closed`、`stopped`、`fault`。
+失败或拒绝统一返回：
 
 ```json
-{"type":"reply","protocol_version":1,"device_id":"medicine_cabinet_01","cmd_id":"0002","stage":"rejected","code":"INTERLOCK_BLOCKED"}
-{"type":"reply","protocol_version":1,"device_id":"medicine_cabinet_01","cmd_id":"0003","stage":"failed","code":"OVERCURRENT"}
+{"cmd_id":"1002","state":"fault"}
 ```
+
+最近 32 条 `cmd_id` 和结果持久化在 NVS。电脑在未收到结果、发送失败或断线重连后，
+必须重发完全相同的 `cmd_id`；ESP32 只返回缓存状态，不会重复驱动电机。电脑程序
+对同一时刻的运动命令做串行化，并在状态未确认时阻止新的运动命令；`stop` 和
+`query_status` 仍可用于恢复确认。
 
 状态在变化时立即上报，并默认每 5 秒上报一次：
 
 ```json
-{"type":"status","protocol_version":1,"device_id":"medicine_cabinet_01","left":"closed","right":"stopped","right_enabled":false,"motor":"stopped","fault":[]}
+{"type":"status","left":"closed","right":"stopped","right_enabled":false,"motor":"stopped","fault":[]}
 ```
 
-TCP 建立后 ESP32 首先发送 online 消息，随后立即发送状态：
+鉴权成功后 ESP32 首先发送 online 消息，随后立即发送状态：
 
 ```json
-{"type":"online","protocol_version":1,"device_id":"medicine_cabinet_01","online":true}
+{"type":"online","online":true}
 ```
 
-TCP 没有 MQTT 遗嘱。ESP32 每 10 秒发送一次心跳，30 秒未收到
-`heartbeat_ack` 就断开并重新发现电脑；同时启用了 TCP keepalive。机器人电脑
-应在 socket 断开时立即标记设备离线，并正确回应心跳。通信断开不会重放网络
-命令，也不会绕过本地限位、互锁、急停和电流保护。
+ESP32 每 10 秒发送 `{"type":"heartbeat"}`，电脑回复 `{"type":"alive"}`。
+30 秒未收到 `alive`，或 TCP keepalive/Socket 检测到断线时，ESP32 关闭连接并重新
+执行 UDP 发现和鉴权。通信任务与门控制任务分离；通信异常不会停掉限位检测、
+OLED 或门状态机，也不会绕过本地互锁、急停和电流保护。
 
-机器人发送命令后应等待 `accepted`/`rejected`。超时或断线后如果需要确认结果，
-必须用原来的 `cmd_id` 重发，不能换新 ID；ESP32 会返回持久化结果而不重复动作。
-机器人不得在重连后自动重放没有人工或业务逻辑确认的旧命令。
-
-电脑端联调服务器：
-
-```powershell
-python tools\door_tcp_server.py --port 8888
-```
-
-这个简易工具只提供 TCP 调试，依靠固件的热点网关回退连接；完整联调应运行
-`Robot_Control`，同时提供 UDP `5000` 发现服务和 TCP `8888` 服务。工具支持
-`lo`、`lc`、`ro`、`rc`、`oa`、`ca`、`stop`、`reset` 和 `status`。Windows 防火墙需要允许
-专用网络上的 UDP `5000` 和 TCP `8888` 入站通信。
+完整联调必须运行独立目录中的 `Robot_Control.exe`。仓库中的
+`tools/door_tcp_server.py` 是未带双向鉴权的早期 TCP 调试工具，不适用于当前协议。
+Windows 防火墙需要允许专用网络上的 UDP `5000` 和 TCP `8888` 入站通信。
 
 为防止掉电后丢失命令幂等记录，程序不会在 NVS 初始化异常时自动擦除分区；
 此时电机保持关闭，需要维护人员确认数据备份和机器人停机状态后再执行 NVS 维护。
@@ -201,11 +220,22 @@ cd C:\Users\Godwin\Desktop\esp32_s3_gpio_io_demo
 . C:\Espressif\tools\Microsoft.v5.4.2.PowerShell_profile.ps1
 ```
 
-配置 Wi-Fi、设备 ID、门方向、速度和安全参数：
+配置门方向、速度和安全参数：
 
 ```powershell
 idf.py menuconfig
 ```
+
+Wi-Fi 凭据和通信密钥不得提交到 Git。设备通过 USB 串口写入 NVS，门停止时依次执行：
+
+```text
+netcfg set {"ssid":"Pharmacy_Door_24G","password":"路由器密码"}
+netcfg auth {"psk":"与电脑端相同的64位十六进制密钥"}
+```
+
+每条设置成功后控制器都会自动重启，因此第二条命令要在第一次重启完成后发送。
+命令只更新网络或鉴权键，不会擦除门参数或 `cmd_history`。串口日志会隐藏密码和
+PSK 内容。已写入 NVS 的设备以 NVS 为准，不应依赖本机 `sdkconfig` 中的明文配置。
 
 进入：
 
